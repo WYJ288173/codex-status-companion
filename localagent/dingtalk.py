@@ -50,6 +50,7 @@ class DwsDingTalk:
         self.cfg = cfg
         self.db = db
         self.on_message = on_message
+        self.auth_watch = None  # main.run() 注入 DwsAuthWatch；鉴权类失败自动拉起登录
         dt_cfg = cfg.dingtalk
         self.poll_seconds = int(dt_cfg.get("poll_seconds", 20))
         self.backfill_hours = int(dt_cfg.get("backfill_hours", 1))
@@ -79,6 +80,11 @@ class DwsDingTalk:
                 except Exception as e:
                     self.db.set_state("dingtalk_conn", "dws_error")
                     self.db.audit("dingtalk", "poll_failed", "", str(e)[:200])
+                    if self.auth_watch is not None:
+                        try:
+                            self.auth_watch.on_poll_error(str(e))
+                        except Exception as ae:
+                            self.db.audit("dingtalk", "auth_watch_error", "", str(ae)[:200])
                     if attempt < 2:
                         await asyncio.sleep(10)
             now_dt = datetime.now(CST)

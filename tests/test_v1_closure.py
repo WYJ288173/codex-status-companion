@@ -293,6 +293,9 @@ _proj_ws = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _real_entries = _y.safe_load(open(os.path.join(_proj_ws, "workspace/config/auth_list.yaml"),
                                   encoding="utf-8"))["entries"]
 sub_e = next(e for e in _real_entries if e["id"] == "ateye-write-modify-substatus")
+# 测试不依赖真实授权窗口（业务有效期会随续期决策变化）：改为相对有效期
+from datetime import datetime as _dt, timedelta as _td
+sub_e["expiry"] = (_dt.now().astimezone() + _td(days=30)).isoformat(timespec="seconds")
 argv = authlist.render_command(sub_e, {"modifyId": "12345678", "subStatus": "40"})
 check("订正命令渲染(机器约束在命令中)",
       argv[0] == "python3" and "ateye_invoke.py" in argv[1]

@@ -10,6 +10,7 @@ import uvicorn
 from .config import Config
 from .db import DB, now
 from .dingtalk import build as build_ding
+from .dwsauth import DwsAuthWatch
 from .menubar import MenuBar
 from .notify import Notifier
 from .pet import PetUI
@@ -32,6 +33,8 @@ def reload_config():
     APP.ding.cfg = cfg
     if hasattr(APP.ding, "groups"):
         APP.ding.groups = {g.get("name"): g for g in cfg.groups}
+    if getattr(APP, "auth_watch", None) is not None:
+        APP.auth_watch.cfg = cfg
     return cfg
 
 
@@ -95,6 +98,13 @@ async def run():
     asyncio.create_task(app.notifier.reopen_loop())
     asyncio.create_task(_periodic_cleanup())
     asyncio.create_task(app.pipeline.worker_loop())
+    if not app.cfg.mock and app.cfg.dingtalk.get("mode", "dws") == "dws":
+        auth_watch = DwsAuthWatch(app.cfg, app.db, app.notifier)
+        APP.auth_watch = auth_watch
+        if hasattr(app.ding, "auth_watch"):
+            app.ding.auth_watch = auth_watch
+        auth_watch.startup_check()
+        asyncio.create_task(auth_watch.periodic_loop())
     if not app.cfg.mock and app.cfg.engines.get("probe_on_start", True):
         asyncio.create_task(_probe_engines())
     await app.ding.start()

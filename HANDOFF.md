@@ -218,3 +218,28 @@
 - 开启私聊采集：agent.yaml 设 dingtalk.private_collect=true，先观察
   private_irrelevant 噪音量与草稿质量 1 周。
 - 私聊自动回复暂不开放，后续单独评估。
+
+# 交接存档追加（2026-12-19 · dws 鉴权看护与授权续期）
+
+## 背景
+- dws refresh token 2026-10-21 过期后轮询持续失败近 2 个月（poll_failed 累计 26 万条，
+  小窗 toast 未能引起注意）；当日手动 `dws auth login` 后采集即恢复，证实根因为鉴权过期。
+- 10-21 断链初始诱因是 DNS 故障（recovery/last_error.json 实证），30 天后演变为鉴权失效。
+
+## 已交付（v16 测试 34 项 + 全量回归通过，服务已重启生效）
+1. 【新模块】localagent/dwsauth.py：DwsAuthWatch 鉴权看护
+   - 启动 + 每 24h（auth_check_hours）本地读 ~/.dws/profiles.json（零网络）判断 refreshExpAt；
+   - 剩余 < auth_renew_days（默认 5 天）时提前拉起 `dws auth login`，避免过期才补救；
+   - 轮询报 category=auth 错误立即拉起登录（DNS/网络故障不误触发）；单飞 + 60 分钟冷却；
+   - 登录看护：profiles 恢复健康→通知恢复；10 分钟未扫码终止待冷却重试；输出落
+     workspace/logs/dws_auth.log；全程审计（dws_login_triggered/success/failed/timeout）。
+2. 【双通道提醒】Notifier.critical()：pet toast + macOS 系统通知，关键事件不再只靠小窗。
+3. 【接线】main 启动/每日循环（mock 跳过）+ 热加载刷新；dingtalk 轮询失败路径联动（异常隔离）；
+   webapp 首页新增「dws 鉴权」行与 /api/state.dws_auth；agent.yaml 4 个可调参数。
+4. 【授权续期】ateye-write-modify-substatus expiry 2026-09-30 → 2027-06-19（用户确认业务仍需，
+   6 个月窗），审计 authlist_entry_renewed；flyrp-write-fix-fee 保持失效示例态。
+5. 【测试去墙钟】v1/v13 对写条目改用相对有效期，不再随业务授权窗口到期变红。
+
+## 遗留
+- v1 84/84、v13 18/18、v2~v15、v16 34/34 全绿。
+- git：本批（含 10-26 未提交批次）已分两笔提交并推送。

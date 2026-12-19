@@ -96,7 +96,7 @@ entries:
       modifyId: ^\d{6,20}$
       subStatus: ^[0-9A-Za-z_]{1,32}$
     timeout: 600
-  expiry: '2026-09-30T23:59:59+08:00'
+  expiry: '2027-06-19T23:59:59+08:00'
   maxExecutions: 5
   disableOnFailure: true
   enabled: true

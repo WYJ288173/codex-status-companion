@@ -36,6 +36,15 @@ async def main():
     for f in ("agent.yaml", "auth_list.yaml", "solutions.yaml", "reply_policy.yaml"):
         shutil.copy(os.path.join(REPO, "workspace", "config", f),
                     os.path.join(ws, "config", f))
+    # 测试不依赖真实授权窗口：写条目有效期改为相对日期
+    import yaml as _ay
+    from datetime import datetime as _dt, timedelta as _td
+    _ap_al = os.path.join(ws, "config", "auth_list.yaml")
+    _al = _ay.safe_load(open(_ap_al)) or {}
+    for _e in _al.get("entries", []):
+        if _e.get("scope") == "write":
+            _e["expiry"] = (_dt.now().astimezone() + _td(days=30)).isoformat(timespec="seconds")
+    _ay.safe_dump(_al, open(_ap_al, "w"), allow_unicode=True, sort_keys=False)
     import yaml as _y
     ap = os.path.join(ws, "config", "agent.yaml")
     ad = _y.safe_load(open(ap)) or {}
