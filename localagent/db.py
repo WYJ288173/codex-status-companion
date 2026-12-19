@@ -105,8 +105,9 @@ class DB:
 
     def exec(self, sql, *args):
         with self._lock:
-            self.conn.execute(sql, args)
+            cursor = self.conn.execute(sql, args)
             self.conn.commit()
+            return cursor.rowcount
 
     def q(self, sql, *args):
         with self._lock:

@@ -24,6 +24,7 @@ td,th{padding:6px 8px;border-bottom:1px solid #22303a;text-align:left;vertical-a
 button{background:#00c16a;border:0;color:#06281a;border-radius:6px;padding:4px 10px;cursor:pointer;font-size:12px}
 button.gray{background:#374151;color:#e6edf3}
 button.red{background:#f87171;color:#111}
+button:disabled{opacity:.45;cursor:default}
 h2{font-size:16px;margin:0 0 12px}
 pre{white-space:pre-wrap;font-size:12px;color:#9fb3c0}
 input,select{background:#0f1417;color:#e6edf3;border:1px solid #22303a;border-radius:6px;padding:4px 8px;font-size:12px}
@@ -32,7 +33,16 @@ input,select{background:#0f1417;color:#e6edf3;border:1px solid #22303a;border-ra
 <a href="/">状态</a><a href="/history">历史记录</a><a href="/alerts">报警中心 {badge}</a>
 <a href="/replies">待回复工作台</a>
 <a href="/reports">报告</a><a href="/authlist">授权清单</a><a href="/solutions">方案库</a><a href="/groups">钉群配置</a><a href="/audit">审计日志</a><a href="/storage">存储管理</a>
-</header><main>{body}</main></body></html>"""
+</header><main>{body}</main><script>
+async function ignoreAll(kind,button,count){
+const label=kind==='alerts'?'待确认报警':'待回复';
+if(!confirm('忽略全部 '+count+' 条'+label+'？覆盖所有时间和筛选条件，历史记录保留。'))return;
+const original=button.textContent;button.disabled=true;button.textContent='正在忽略…';
+try{const r=await fetch('/api/'+kind+'/ignore_all',{method:'POST'});
+if(!r.ok)throw new Error('HTTP '+r.status);const j=await r.json();
+if(j.error)throw new Error(j.error);alert('已忽略 '+j.count+' 条'+label);location.reload();
+}catch(e){alert('忽略失败：'+e.message);button.disabled=false;button.textContent=original;}}
+</script></body></html>"""
 
 TEST_FILTER = "(r.trigger_type IS NULL OR r.trigger_type != 'simulate')"
 
@@ -81,6 +91,9 @@ def build_app(app_ctx):
         versions = db.get_state("engine_versions", "{}")
         writes_disabled = bool(app_ctx.cfg.agent.get("writes_disabled", False))
         paused = db.get_state("tasks_paused") == "1"
+        from .engine import engine_chain
+        eng_chain = engine_chain(app_ctx.cfg)
+        fb_on = bool(app_ctx.cfg.engines.get("allow_fallback", False))
         unavail = db.one("SELECT COUNT(*) c FROM runs WHERE status='engine_unavailable'")["c"]
         try:
             probe = json.loads(db.get_state("engine_probe", "{}") or "{}")
@@ -120,11 +133,14 @@ def build_app(app_ctx):
             for d in days7)
         unavail_link = ("<a style='color:#7ee7b0' href='/history?days=7&"
                         "status_f=engine_unavailable'>查看并一键重跑</a>" if unavail else "-")
-        body = f"""<script>setTimeout(()=>location.reload(), 5000)</script>
+        body = f"""<script>setTimeout(()=>location.reload(), 5000);
+async function toggleEngineFB(){{if({int(not fb_on)}&&!confirm('确认允许降级到非默认引擎（{(' → '.join(eng_chain[1:])) or 'fallback 引擎'}）？默认策略仅 {eng_chain[0]}，开启后其不可用时将自动调用降级引擎。'))return;
+await fetch('/api/settings/engine_fallback_toggle',{{method:'POST'}}).then(()=>location.reload())}}</script>
         <div class="card"><h2>实时状态（5 秒自动刷新）</h2><table>
         <tr><td>常驻进程</td><td class="ok">running（启动于 {db.get_state('agent_started_at', '-')}，内存 {mem_mb:.0f} MB）</td></tr>
         <tr><td>钉钉连接</td><td class="{ 'ok' if conn in ('connected','mock','dws_polling') else 'warn' }">{'● 健康' if conn in ('connected','mock','dws_polling') else '● 异常'}（{conn}）</td></tr>
         <tr><td>上次轮询 / 最近命中</td><td>{db.get_state('dws_last_poll','-') or '-'} / {db.get_state('dws_last_hit','-') or '-'}</td></tr>
+        <tr><td>dws 鉴权</td><td>{db.get_state('dws_auth','-') or '-'}</td></tr>
         <tr><td>引擎可用性</td><td>{db.get_state('engine_versions','-')}</td></tr>
         <tr><td>引擎/模型探针</td><td>{probe_txt}</td></tr>
         <tr><td>Skill 配置告警</td><td class="{skw_cls}">{skw_txt}</td></tr>
@@ -137,6 +153,8 @@ def build_app(app_ctx):
             <td><button class="gray" onclick="fetch('/api/settings/pause_toggle',{{method:'POST'}}).then(()=>location.reload())">{'恢复任务' if paused else '暂停所有任务'}</button></td></tr>
         <tr><td>群回复</td><td>{'开' if app_ctx.cfg.dingtalk.get('reply_enabled') else '关'}</td>
             <td><button class='gray' onclick="fetch('/api/settings/reply_toggle',{{method:'POST'}}).then(()=>location.reload())">切换</button></td></tr>
+        <tr><td>引擎降级（非 {eng_chain[0]}）</td><td class="{'warn' if fb_on else 'ok'}">{'允许降级：' + ' → '.join(eng_chain) if fb_on else '仅 ' + eng_chain[0] + '（codex 等非默认引擎禁用）'}</td>
+            <td><button class="gray" onclick="toggleEngineFB()">{'允许降级' if not fb_on else '恢复仅默认引擎'}</button></td></tr>
         </table></div>
         <div class="card"><h2>执行中的任务实例</h2><table>
         {''.join(f"<tr><td>{r['run_id']}</td><td>{r['source']}</td><td>{r['started_at']}</td></tr>" for r in running) or '<tr><td>无</td></tr>'}
@@ -650,10 +668,16 @@ alert(j.ok?('门禁已：'+(j.enabled?'开启':'关闭')):(j.error||'失败'));l
                  f"{'checked' if show_test else ''}> 测试数据</label> "
                  f"<button class='gray'>筛选</button></form></div>")
         pend = rows("pending")
+        pending_total = db.one(
+            "SELECT COUNT(*) c FROM alerts a LEFT JOIN runs r ON a.run_id=r.run_id "
+            f"WHERE a.status='pending' AND {TEST_FILTER}")["c"]
         body += ("<div class='card'><h2>待确认（有问题，强提醒）</h2>"
                  "<p><button onclick=\"bulk('ack')\">批量确认</button> "
                  "<button class='gray' onclick=\"bulk('ignore')\">批量忽略</button> "
+                 f"<button class='red' {'disabled' if not pending_total else ''} "
+                 f"onclick=\"ignoreAll('alerts',this,{pending_total})\">忽略全部待确认报警（{pending_total}）</button> "
                  "<label style='font-size:12px;color:#9fb3c0'><input type='checkbox' onclick=\"document.querySelectorAll('.sel').forEach(c=>c.checked=this.checked)\"> 全选</label></p>"
+                 "<p style='font-size:12px;color:#9fb3c0'>一键忽略覆盖全部真实待确认报警（含筛选范围外）；保留历史，并沿用忽略冷却规则。</p>"
                  "<table><tr><th></th><th>级别</th><th>摘要</th><th>来源</th><th>预警时间</th><th>采集时间</th><th>报告</th><th>状态</th><th>操作</th></tr>"
                  + (pend or "<tr><td colspan=9>无</td></tr>") + "</table></div>")
         body += ("<div class='card'><h2>钉群消息清单"
@@ -758,6 +782,14 @@ alert(j.ok?('门禁已：'+(j.enabled?'开启':'关闭')):(j.error||'失败'));l
         a = db.one("SELECT * FROM alerts WHERE alert_id=?", alert_id)
         group = a["source_group"] if a else ""
         return app_ctx.pipeline.manual_trigger_solution(code, params, group)
+
+    @app.post("/api/alerts/ignore_all")
+    def alerts_ignore_all():
+        return {"count": app_ctx.notifier.ignore_all()}
+
+    @app.post("/api/replies/ignore_all")
+    def replies_ignore_all():
+        return {"count": app_ctx.pipeline.reject_all_replies()}
 
     @app.post("/alerts/{alert_id}/{op}")
     def alert_op(alert_id: str, op: str):
@@ -1012,6 +1044,7 @@ window.addEventListener('load',watchExecuting)
     def replies_workbench():
         """待回复工作台：统一展示钉群/@我/私聊/审计播报/高风险拦截的待确认回复草稿。"""
         from . import render as rdr
+        pending_total = db.one("SELECT COUNT(*) c FROM auth_exec WHERE exec_result='pending_reply'")["c"]
         rows = db.q("SELECT ae.id, ae.run_id, ae.ts, ae.reject_reason, ae.payload, "
                     "r.source_text AS run_text, r.report_path, r.trigger_type "
                     "FROM auth_exec ae LEFT JOIN runs r ON ae.run_id=r.run_id "
@@ -1088,7 +1121,10 @@ const j=await jfetch('/api/reanalyze/'+run,{method:'POST',headers:{'Content-Type
 body:JSON.stringify({note:note})});
 alert(j.result||j.error||'已发起');location.reload()}catch(e){alert('操作失败：'+e.message)}}
 </script>"""
-        body = (f"<h2>待回复工作台（{len(rows)} 条待确认）</h2>"
+        body = (f"<h2>待回复工作台（{pending_total} 条待确认）</h2>"
+                f"<p><button class='red' {'disabled' if not pending_total else ''} "
+                f"onclick=\"ignoreAll('replies',this,{pending_total})\">忽略全部待回复（{pending_total}）</button> "
+                f"<span style='color:#9fb3c0;font-size:12px'>清除全部待回复，保留草稿记录；当前展示最近 {len(rows)} 条。</span></p>"
                 f"<p style='color:#9fb3c0;font-size:12px'>统一展示钉群报警 / @我答疑 / 私聊咨询 / "
                 f"审计播报 / 高风险拦截产生的待确认回复草稿；可编辑后发送，发送失败会保留可重试。</p>"
                 + (cards or "<p style='color:#9fb3c0'>当前没有待确认的回复。</p>") + js)
@@ -1296,6 +1332,23 @@ alert(j.result||j.error||'已发起');location.reload()}catch(e){alert('操作�
         _reload()
         db.audit("task", "listen_all_toggled", "", f"listen_all={new}")
         return {"listen_all": new}
+
+    @app.post("/api/settings/engine_fallback_toggle")
+    def engine_fallback_toggle():
+        import yaml as _yaml
+        p = os.path.join(app_ctx.cfg.workspace, "config", "agent.yaml")
+        with open(p, encoding="utf-8") as f:
+            agent = _yaml.safe_load(f) or {}
+        eng = agent.setdefault("engines", {})
+        new = not bool(eng.get("allow_fallback", False))
+        eng["allow_fallback"] = new
+        with open(p, "w", encoding="utf-8") as f:
+            _yaml.safe_dump(agent, f, allow_unicode=True, sort_keys=False)
+        _reload()
+        fb = eng.get("fallback") or []
+        db.audit("engine", "engine_fallback_toggled", "",
+                 f"allow_fallback={new}，fallback={fb}", None)
+        return {"allow_fallback": new}
 
     @app.get("/groups", response_class=HTMLResponse)
     def groups_page():
@@ -1723,6 +1776,7 @@ const r=await fetch('/api/storage/'+op,{{method:'POST'}});const j=await r.json()
             "toast_ts": db.get_state("pet_toast_ts", ""),
             "last_report": db.get_state("last_report", ""),
             "ding_conn": db.get_state("dingtalk_conn", "unknown"),
+            "dws_auth": db.get_state("dws_auth", ""),
             "dws_last_poll": db.get_state("dws_last_poll", ""),
             "dws_last_hit": db.get_state("dws_last_hit", ""),
             "writes_disabled": bool(app_ctx.cfg.agent.get("writes_disabled", False)),

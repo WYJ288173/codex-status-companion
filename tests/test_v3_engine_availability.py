@@ -45,7 +45,8 @@ class Cfg:
     def __init__(self, outputs):
         """outputs: {模型名或 'default' 或 'codex': 该模型的 stdout}"""
         self.outputs = outputs
-        self.engines = {"default": "qodercli", "fallback": ["codex"], "list": [
+        # allow_fallback=True 模拟控制台手动开启降级；默认策略（缺省）仅 default 引擎
+        self.engines = {"default": "qodercli", "allow_fallback": True, "fallback": ["codex"], "list": [
             {"name": "qodercli", "cmd": ["/bin/echo", "{prompt}"],
              "model_fallback": ["M1", "M2"]},
             {"name": "codex", "cmd": ["/bin/echo", "{prompt}"]}]}
@@ -86,6 +87,15 @@ check("模型链默认模型在首位", engine.engine_models(c0, "qodercli") == 
 check("未配置模型的引擎返回 [None]", engine.engine_models(c0, "codex") == [None])
 check("引擎链 default 优先", engine.engine_chain(c0) == ["qodercli", "codex"])
 
+# ---------- 1b. 引擎降级门禁：默认仅 default 引擎，codex 不参与 ----------
+c_gate = Cfg({})
+c_gate.engines["allow_fallback"] = False
+check("allow_fallback 关闭时链仅 default", engine.engine_chain(c_gate) == ["qodercli"],
+      str(engine.engine_chain(c_gate)))
+del c_gate.engines["allow_fallback"]
+check("allow_fallback 缺省时链仅 default", engine.engine_chain(c_gate) == ["qodercli"],
+      str(engine.engine_chain(c_gate)))
+
 
 def new_db():
     return DB(os.path.join(tempfile.mkdtemp(), "t.sqlite"))
@@ -122,6 +132,19 @@ except engine.EngineUnavailable as e:
     check("全不可用抛 EngineUnavailable", "资源不可用" in str(e) or "不可用" in str(e), str(e)[:80])
 except Exception as e:
     check("全不可用抛 EngineUnavailable", False, f"got {type(e).__name__}: {e}")
+
+# ---------- 4b. 门禁关闭：qodercli 全不可用时也不调用 codex（默认策略） ----------
+db = new_db()
+cfg = Cfg({"default": QUOTA_TXT, "M1": QUOTA_TXT, "M2": QUOTA_TXT, "codex": OK_JSON})
+cfg.engines["allow_fallback"] = False
+try:
+    res, eng, ver = asyncio.run(engine.analyze(cfg, db, {"text": "报警", "extra": {}}, "run-gated"))
+    check("门禁关闭时不调用 codex", False, f"analyze 成功返回 {eng}/{ver}")
+except engine.EngineUnavailable:
+    check("门禁关闭时不调用 codex", True)
+except Exception as e:
+    check("门禁关闭时不调用 codex", False, f"got {type(e).__name__}: {e}")
+check("门禁关闭时无引擎降级审计", len(audits(db, "engine_downgraded")) == 0)
 
 # ---------- 5. 真实分析失败仍抛普通错误（不被误判为资源不可用） ----------
 db = new_db()
@@ -245,6 +268,8 @@ for rt in app.routes:
         ep.setdefault(getattr(rt, "path", ""), rt.endpoint)
 st = ep["/"]().body.decode()
 check("状态页展示引擎/模型探针", "引擎/模型探针" in st and "qodercli/M1=ok" in st)
+check("状态页展示引擎降级开关行", "引擎降级（非 qodercli）" in st
+      and "engine_fallback_toggle" in st and "toggleEngineFB" in st)
 check("状态页展示 Skill 配置告警行", "Skill 配置告警" in st)
 check("状态页展示可重试计数与入口", "引擎资源不可用（可重试）" in st
       and "status_f=engine_unavailable" in st)

@@ -2,6 +2,8 @@
 
 日期：2026-08-14
 
+最近更新：2026-10-26。本次补充 macOS 应用程序入口、图标补启及报警/待回复一键忽略的已交付设计；原休假值守建设背景和阶段计划保留。
+
 ## 1. 背景与目标
 
 LocalAgent 是运行在工作电脑上的本地工作助手，目标是在用户 8 月底休假期间，能够在用户不随时守在电脑前的情况下，替用户完成低风险答疑、审计告警分析、监控预警初步分析，并把高风险事项沉淀为待确认报告或草稿。
@@ -27,6 +29,8 @@ LocalAgent 是运行在工作电脑上的本地工作助手，目标是在用户
 - 审计方案库：`workspace/config/solutions.yaml` 已可按告警码沉淀诊断步骤和写操作计划。
 - 回复门禁：已有 `reply_enabled`、群级 `auto_reply`、`auto_reply_types`、写操作二次确认。
 - 验收基础：已有 mock acceptance、真实告警回归、引擎可用性测试和同类报警关联测试雏形。
+- 应用入口（2026-10-26）：已安装 `/Applications/LocalAgent.app`，可从“应用程序”双击启动后台、菜单栏和桌面小窗。
+- 积压处理（2026-10-26）：报警中心和待回复工作台均支持一键忽略全部待办，覆盖筛选和分页之外的积压，保留历史记录与审计。
 
 主要风险：
 
@@ -276,6 +280,55 @@ auto_reply:
 - 群未开启自动回复，即使风险门禁通过，也进入 `pending_confirm`。
 - 群开启自动回复，但风险门禁不通过，也不能发群。
 
+### 4.7 macOS 应用入口与图标恢复（2026-10-26 已交付）
+
+用户在“应用程序”中看到 `LocalAgent.app`，可据此确认应用入口已安装；双击后由现有 launchd 服务托管后台，并恢复菜单栏和桌面小窗。应用入口已安装和后台/图标已运行分别验证，不能仅以管理页面能访问判断图标已启动。
+
+启动链路：
+
+```text
+/Applications/LocalAgent.app
+  -> scripts/start.sh
+  -> launchctl 检查/加载 com.huayang.localagent，并启动后台
+  -> python -m localagent.gui ensure
+  -> 补启菜单栏和桌面小窗
+```
+
+- `scripts/build_app.py` 生成标准 macOS `.app`，包含 `Info.plist`、可执行入口和由现有 `workspace/assets/app_icon.png` 转换的 `.icns` 图标。
+- `start.sh` 对已运行后台使用不带 `-k` 的 `launchctl kickstart`，重复启动不重启后台；GUI 单独检查和补启，显式启动会恢复已隐藏的小窗。
+- `localagent/gui_process.py` 统一管理 GUI 启动。每种 GUI 使用独立 PID 文件及 `flock` 锁，将存活检查、创建子进程和写入 PID 串行化，避免后台冷启动与应用入口同时执行时生成重复图标。
+- 存活判断结合 `waitpid(WNOHANG)`、`kill(pid, 0)` 和系统进程状态，排除本进程或其他父进程尚未回收的僵尸。启动检查失败时输出对应 GUI 日志路径，不报告成功。
+- 应用入口启动失败时弹出错误提示；日志分别为 `workspace/logs/app-launcher.log`、`gui_menubar.log`、`gui_pet.log`。
+- 此版本为依赖本机项目目录与 `.venv` 的应用入口，移动项目后需重新构建安装。
+
+### 4.8 报警与待回复一键忽略（2026-10-26 已交付）
+
+用于报警或草稿积压、用户暂时无力逐条关注的场景。保留已有勾选批量操作，新增无需勾选的全量操作：
+
+| 页面 | 新入口 | 处理范围 | 状态与记录 |
+| --- | --- | --- | --- |
+| 报警中心 `/alerts` | 忽略全部待确认报警（数量） | 全部真实 `pending` 报警，包含时间窗口、筛选及分页之外的记录；排除 `simulate` 测试报警 | 更新为 `ignored`，设置 `ignore_until`，清空 `reopen_at`；保留报警、分析报告和历史 |
+| 待回复工作台 `/replies` | 忽略全部待回复（数量） | 全部 `auth_exec.exec_result='pending_reply'` 草稿，包含页面最近 200 条之外的记录 | 更新为 `rejected`，原因 `user bulk ignored`；保留草稿和处理记录 |
+
+交互约定：
+
+- 按钮展示全量待办数，待回复标题也使用全量数，并单独说明当前列表展示数量；待办为 0 时禁用按钮。
+- 点击后确认全量范围及保留历史，执行期间禁用按钮并显示“正在忽略”；失败显示原因并恢复按钮，成功显示实际处理条数并刷新。
+- 报警忽略沿用 `notify.ignore_cooldown_hours` 配置，默认 4 小时。
+- 忽略只处理执行更新时符合条件的待办，不关闭后续采集、分析或回复开关；更新完成后新增的待办仍按现有规则处理。
+
+接口和实现约定：
+
+| 接口 | 实现 | 返回 |
+| --- | --- | --- |
+| `POST /api/alerts/ignore_all` | `Notifier.ignore_all()` | `{"count": 实际处理条数}` |
+| `POST /api/replies/ignore_all` | `Pipeline.reject_all_replies()` | `{"count": 实际处理条数}` |
+
+- 每类操作使用带待办状态条件的单条 SQL 更新，不循环调用逐条忽略接口；重复调用允许返回 `count=0`，不会修改已确认、已回复等非待办记录。
+- `DB.exec()` 返回受影响行数，接口按实际结果反馈，不假设页面展示数量等于提交时数量。
+- 报警记录 `alerts_ignored_all` 审计，包含数量和冷却时间；待回复记录 `replies_ignored_all` 审计，包含数量。
+- 忽略操作不触发钉钉发送。已经发起的发送无法撤回；若它与忽略操作重叠，发送失败仅允许更新仍处于 `pending_reply` 的记录，不能把已忽略草稿恢复为待回复。
+
 ## 5. 分阶段建设计划
 
 ### 阶段 0：基线冻结与回放集整理（1 天）
@@ -517,7 +570,39 @@ auto_reply:
 - `reply_enabled=false` -> 不发任何群回复。
 - `writes_disabled=true` -> 不生成可执行写操作。
 
+### 6.6 应用入口与一键忽略验收（2026-10-26）
+
+本次回归共 86 项通过：
+
+| 验证入口 | 通过数 | 覆盖范围 |
+| --- | --- | --- |
+| `tests/test_v2_ui_engine.py` | 60 | 现有报警页面、分页、待回复内联、报告及存储边界回归 |
+| `tests/test_v14_workbench.py` | 19 | 待回复工作台、草稿编辑/发送/丢弃及回复门禁回归 |
+| `tests/test_v15_bulk_ignore.py` | 4 | 305 条跨时间窗口报警、205 条跨分页草稿、全量计数、历史/终态保持、重复请求、忽略与失败发送并发 |
+| `tests/test_gui_startup.py` | 3 | 直接子进程退出、其他父进程遗留僵尸、同时启动只生成一个 GUI 进程 |
+
+本机部署验收：
+
+- 已验证安装包 `Info.plist`、可执行入口与 `.icns`，并安装到 `/Applications/LocalAgent.app`。
+- 已通过 macOS `open` 打开应用，菜单栏和小窗进程正常；同时执行两次启动脚本仍只有 1 个后台、1 个菜单栏和 1 个小窗进程。
+- 后台无执行中任务时重载，实际 `/alerts`、`/replies` 页面已验证按钮、全量计数和脚本加载。
+- 一键忽略的状态变更在临时数据库验证，验收未主动清理真实待办或发送真实消息。
+
 ## 7. 上线与运行策略
+
+### 7.1 本机安装与启动
+
+虚拟环境与 launchd 配置就绪后，构建并安装应用入口：
+
+```bash
+cd /Users/huayang/developer/LocalAgent
+./.venv/bin/python scripts/build_app.py
+ditto tmp/LocalAgent.app /Applications/LocalAgent.app
+```
+
+日常从“应用程序”双击 LocalAgent；命令行启动或恢复图标使用 `bash scripts/start.sh`，停止使用 `bash scripts/stop.sh`。管理页面为 `http://127.0.0.1:8765`，后台日志为 `workspace/logs/localagent.{log,err}`。
+
+### 7.2 值守策略与紧急开关
 
 默认策略：
 
@@ -583,3 +668,9 @@ auto_reply:
 4. 补充 acceptance 测试，证明高风险消息即使群配置允许也不会自动回复。
 
 阶段 1 完成后，再推进退改底座答疑的证据收集链路。这样可以先把休假期间最大的风险“误自动回复”降下来，再逐步提高可用回复率。
+
+## 11. 变更记录
+
+| 日期 | 变更 | 实施与验证记录 |
+| --- | --- | --- |
+| 2026-10-26 | 补充 macOS 应用安装入口、图标补启及启动并发保护；补充报警/待回复一键忽略的全量范围、状态、接口、审计和并发规则 | [本次实施计划与验证结果](../plans/2026-10-26-localagent-app-bulk-ignore.md)，本次回归 86 项通过 |

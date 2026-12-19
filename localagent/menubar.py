@@ -13,43 +13,14 @@ class MenuBar:
         self.port = cfg.web.get("port", 8765)
 
     def start(self):
-        """rumps 需要独占进程主线程，跑在独立 GUI 子进程里；已存在则不重复启动。
-        用 PID 文件做守卫：pgrep -f 在守护进程上下文会误判“已运行”，导致从不拉起。"""
-        import os
-        import subprocess
-        import sys
-        pidfile = os.path.join(self.cfg.workspace, "data", "menubar.pid")
-        if self._pid_alive(pidfile):
-            self.db.audit("ui", "menubar_already_running")
-            return
-        # 用 sys.prefix 推导 venv 解释器：sys.executable 在 macOS 可能被解析成裸基础
-        # Python（丢失 venv site-packages），导致子进程 import rumps 失败而退出。
-        py = os.path.join(sys.prefix, "bin", "python")
-        if not os.path.exists(py):
-            py = sys.executable
-        try:
-            logp = os.path.join(self.cfg.workspace, "logs", "gui_menubar.log")
-            lf = open(logp, "a")
-            p = subprocess.Popen([py, "-m", "localagent.gui", "menubar"],
-                                 start_new_session=True, stdout=lf, stderr=lf)
-            with open(pidfile, "w") as f:
-                f.write(str(p.pid))
-            self.db.audit("ui", "menubar_process_spawned", "", str(p.pid))
-        except Exception as e:
-            self.db.audit("ui", "menubar_spawn_failed", "", str(e)[:120])
+        """在独立主线程进程运行菜单栏；与后台/其他启动器互斥补启。"""
+        from .gui_process import spawn_once
+        spawn_once(self.cfg, self.db, "menubar")
 
     @staticmethod
     def _pid_alive(pidfile):
-        import os
-        try:
-            with open(pidfile) as f:
-                pid = int(f.read().strip())
-            os.kill(pid, 0)
-            return True
-        except (FileNotFoundError, ValueError, ProcessLookupError):
-            return False
-        except PermissionError:
-            return True  # 进程存在但非当前用户所有，视为存活
+        from .gui_process import pid_alive
+        return pid_alive(pidfile)
 
     def run_foreground(self):
         try:

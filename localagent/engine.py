@@ -223,8 +223,11 @@ def _model_flag(cfg, name):
 
 
 def engine_chain(cfg):
-    """引擎链：default 在前，其后 fallback（去重）。"""
+    """引擎链：default 在前，其后 fallback（去重）。
+    非 default 引擎（如 codex）默认禁用，仅在控制台手动开启 allow_fallback 后才参与降级。"""
     name = cfg.engines.get("default", "qodercli")
+    if not cfg.engines.get("allow_fallback", False):
+        return [name]
     fb_raw = cfg.engines.get("fallback", [])
     fb = [fb_raw] if isinstance(fb_raw, str) else list(fb_raw or [])
     chain = [name] + [x for x in fb if x and x != name]

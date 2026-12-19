@@ -130,41 +130,16 @@ class PetUI:
         pass  # pet 通过 /api/state 轮询 pending 自行弹 modal
 
     def start_gui_process(self):
-        """AppKit 要求 NSWindow 在进程主线程创建，守护进程主线程被 asyncio 占用，
-        因此小窗跑在独立子进程里。已存在或已隐藏则不启动。
-        用 PID 文件守卫：pgrep -f 在守护进程上下文会误判“已运行”。"""
+        """在独立主线程进程运行小窗；隐藏时跳过，并防止并发重复启动。"""
         if self.db.get_state("pet_hidden") == "1":
             return
-        pidfile = os.path.join(self.cfg.workspace, "data", "pet.pid")
-        if self._pid_alive(pidfile):
-            self.db.audit("ui", "pet_already_running")
-            return
-        try:
-            import sys
-            py = os.path.join(sys.prefix, "bin", "python")
-            if not os.path.exists(py):
-                py = sys.executable
-            logp = os.path.join(self.cfg.workspace, "logs", "gui_pet.log")
-            lf = open(logp, "a")
-            p = subprocess.Popen([py, "-m", "localagent.gui", "pet"],
-                                 start_new_session=True, stdout=lf, stderr=lf)
-            with open(pidfile, "w") as f:
-                f.write(str(p.pid))
-            self.db.audit("ui", "pet_process_spawned", "", str(p.pid))
-        except Exception as e:
-            self.db.audit("ui", "pet_spawn_failed", "", str(e)[:120])
+        from .gui_process import spawn_once
+        spawn_once(self.cfg, self.db, "pet")
 
     @staticmethod
     def _pid_alive(pidfile):
-        try:
-            with open(pidfile) as f:
-                pid = int(f.read().strip())
-            os.kill(pid, 0)
-            return True
-        except (FileNotFoundError, ValueError, ProcessLookupError):
-            return False
-        except PermissionError:
-            return True
+        from .gui_process import pid_alive
+        return pid_alive(pidfile)
 
     def start_foreground(self):
         """在 GUI 子进程主线程内运行小窗（阻塞）。"""

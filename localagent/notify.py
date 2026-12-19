@@ -32,6 +32,13 @@ class Notifier:
         else:
             self._sys_notify(text)
 
+    def critical(self, text):
+        """关键事件（鉴权过期需扫码等）：toast + macOS 系统通知双通道，确保用户看到。"""
+        self.db.audit("ui", "critical_notice", "", text)
+        if self.ui:
+            self.ui.toast(text)
+        self._sys_notify(text)
+
     def raise_alerts(self, run_id, group, anomalies):
         pending = []
         for a in anomalies:
@@ -85,6 +92,18 @@ class Notifier:
         self.db.update("alerts", "alert_id", alert_id, status="ignored", ignore_until=until)
         self.db.audit("ui", "alert_ignored", alert_id, f"cooldown {hours}h")
         self._push_modal()
+
+    def ignore_all(self):
+        """一次清除全部真实待确认报警，不受页面筛选、时间和分页限制。"""
+        hours = self.cfg.notify.get("ignore_cooldown_hours", 4)
+        until = (datetime.now().astimezone() + timedelta(hours=hours)).isoformat(timespec="seconds")
+        count = self.db.exec(
+            "UPDATE alerts SET status='ignored', ignore_until=?, reopen_at=NULL "
+            "WHERE status='pending' AND NOT EXISTS "
+            "(SELECT 1 FROM runs r WHERE r.run_id=alerts.run_id AND r.trigger_type='simulate')",
+            until)
+        self.db.audit("ui", "alerts_ignored_all", "", f"count={count}, cooldown {hours}h")
+        return count
 
     async def reopen_loop(self):
         while True:

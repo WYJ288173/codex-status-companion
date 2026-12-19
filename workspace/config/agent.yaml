@@ -11,8 +11,14 @@ dingtalk:
   listen_all: true
   owner_name: 华扬
   reply_on_normal: true
+  # dws 鉴权看护：启动/每日检查 profiles.json，鉴权过期或剩余不足 renew_days 时自动拉起 dws auth login
+  auth_renew_days: 5
+  auth_check_hours: 24
+  auth_retry_minutes: 60
+  auth_login_timeout_minutes: 10
 engines:
   default: qodercli
+  allow_fallback: false
   fallback:
   - codex
   list:

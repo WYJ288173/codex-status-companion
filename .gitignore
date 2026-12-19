@@ -21,3 +21,4 @@ __pycache__/
 .flyeye_*.json
 .tmp/
 .tmp_*
+.alm*.json

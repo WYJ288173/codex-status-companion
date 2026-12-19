@@ -894,8 +894,10 @@ class Pipeline:
                            exec_result="replied", reject_reason="")
             self.db.audit("dingtalk", "reply_sent_manual", group, "", row["run_id"])
         else:
-            self.db.update("auth_exec", "id", exec_id, exec_result="pending_reply",
-                           reject_reason="发送失败：消息未投递到钉群，可重试（详见 reply_failed 审计）")
+            # 发送期间可能已被批量忽略；失败不能把已丢弃草稿恢复为待回复。
+            self.db.exec("UPDATE auth_exec SET reject_reason=? "
+                         "WHERE id=? AND exec_result='pending_reply'",
+                         "发送失败：消息未投递到钉群，可重试（详见 reply_failed 审计）", exec_id)
             self.db.audit("dingtalk", "send_manual_failed", group, "", row["run_id"])
         return row["run_id"], ok
 
@@ -908,6 +910,13 @@ class Pipeline:
                        exec_result="rejected", reject_reason="user discarded")
         self.db.audit("dingtalk", "reply_rejected", "", "", row["run_id"])
         return row["run_id"]
+
+    def reject_all_replies(self):
+        """丢弃全部待回复草稿，保留内容和记录，不执行发送。"""
+        count = self.db.exec("UPDATE auth_exec SET exec_result='rejected', "
+                             "reject_reason='user bulk ignored' WHERE exec_result='pending_reply'")
+        self.db.audit("dingtalk", "replies_ignored_all", "", f"count={count}")
+        return count
 
     def _handle_suggestions(self, run_id, result, source, solutions=None, group=None):
         writes_disabled = bool(self.cfg.agent.get("writes_disabled", False))
