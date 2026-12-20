@@ -138,7 +138,9 @@ class DwsDingTalk:
                       data.get("result", {}).get("conversationMessagesList", [{}])[0].get("messages") or []):
                 if await self._dispatch(name, m, at_me=False):
                     hits += 1
-        if self.cfg.dingtalk.get("private_collect", False):
+        # 私聊采集默认开（PRD V5 #5 / Q3 决策）：仅采集 PRIVATE_WORK_KW 命中的工作相关
+        # 私聊进分析，闲聊只记录不分析；可在 /private 收件箱一键关闭
+        if self.cfg.dingtalk.get("private_collect", True):
             hits += await self._poll_private(start, end)
         if hits:
             self.db.set_state("dws_last_hit", f"{hits} @ {now()}")

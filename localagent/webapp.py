@@ -31,7 +31,7 @@ input,select{background:#0f1417;color:#e6edf3;border:1px solid #22303a;border-ra
 </style></head><body><header>
 <b style="color:#00c16a">●</b> <b>LocalAgent 管理页面</b>
 <a href="/">状态</a><a href="/history">历史记录</a><a href="/alerts">报警中心 {badge}</a>
-<a href="/replies">待回复工作台</a><a href="/skills">Skill 名单</a>
+<a href="/replies">待回复工作台</a><a href="/private">私聊收件箱</a><a href="/skills">Skill 名单</a>
 <a href="/reports">报告</a><a href="/authlist">授权清单</a><a href="/solutions">方案库</a><a href="/groups">钉群配置</a><a href="/audit">审计日志</a><a href="/storage">存储管理</a>
 </header><main>{body}</main><script>
 async function ignoreAll(kind,button,count){
@@ -47,6 +47,59 @@ if(j.error)throw new Error(j.error);alert('已忽略 '+j.count+' 条'+label);loc
 TEST_FILTER = "(r.trigger_type IS NULL OR r.trigger_type != 'simulate')"
 
 from .correlate import alert_time_of  # noqa: E402  预警时间解析（优先正文字段）
+
+# 私聊收件箱（PRD V5 #5）：私聊会话 + @我群消息统一视角
+PRIVATE_FILTER = "(m.conversation_type='private' OR m.matched_rule='at_me_direct')"
+
+
+def _private_retention(cfg):
+    st = cfg.agent.get("storage", {})
+    return int(st.get("private_ignored_days", 30)), int(st.get("private_replied_days", 90))
+
+
+def _private_status_map(db, cfg, run_ids):
+    """run_id → (状态文案, 徽标class)。结论状态机：new → analyzed → replied / ignored / expired。
+    expired 为渲染期计算：待回复草稿超过 ignored 保留期视为过期（不写库、无后台任务）。"""
+    from datetime import datetime as _dt, timedelta as _td
+    from .dingtalk import CST as _CST
+    ign_days, _ = _private_retention(cfg)
+    cutoff = (_dt.now(_CST) - _td(days=ign_days)).strftime("%Y-%m-%d")
+    out = {}
+    if not run_ids:
+        return out
+    ph = ",".join("?" for _ in run_ids)
+    runs = {r["run_id"]: r for r in db.q(f"SELECT run_id, status, report_path "
+                                         f"FROM runs WHERE run_id IN ({ph})", *run_ids)}
+    drafts = {}
+    for r in db.q(f"SELECT run_id, exec_result, ts FROM auth_exec WHERE run_id IN ({ph}) "
+                  f"AND action_type='message_write' ORDER BY id", *run_ids):
+        drafts[r["run_id"]] = r  # 同 run 多条草稿取最新（id 最大）
+    for rid in run_ids:
+        d, ru = drafts.get(rid), runs.get(rid)
+        if d is not None:
+            res = d["exec_result"]
+            if res == "replied":
+                out[rid] = ("已回复", "ok")
+            elif res == "rejected":
+                out[rid] = ("已忽略", "err")
+            elif res == "pending_reply":
+                expired = (d["ts"] or "")[:10] < cutoff
+                out[rid] = (("已过期", "err") if expired else ("待回复", "warn"))
+            elif res == "skipped":
+                out[rid] = ("无发送通道", "err")
+            else:
+                out[rid] = ("已拦截", "warn")
+        elif ru is not None:
+            out[rid] = {"success": ("已分析", "ok"), "failed": ("分析失败", "err"),
+                        "engine_unavailable": ("引擎不可用", "warn"),
+                        "running": ("分析中", "warn")}.get(
+                ru["status"], ("已分析", "ok"))
+    return out
+
+
+def _sess_href(sess):
+    import urllib.parse as _u
+    return "/private/conv?sess=" + _u.quote(sess)
 
 
 def _pager(path, params, total, per, page_n, page_field="page_n", per_field="per",
@@ -1183,6 +1236,302 @@ alert(j.result||j.error||'已发起');location.reload()}catch(e){alert('操作�
                 + _pager("/replies", {}, pending_total, per, page_n)
                 + (cards or "<p style='color:#9fb3c0'>当前没有待确认的回复。</p>") + js)
         return page(body)
+
+    @app.get("/private", response_class=HTMLResponse)
+    def private_inbox(page_n: int = 1, per: int = 20):
+        """私聊与@我 收件箱（PRD V5 #5）：会话聚合视图 + 结论状态机 + 手动清理。
+        红线：授权前不发送——所有回复走 pending_reply 确认链路，本页只呈现不发送。"""
+        from . import render as rdr
+        from . import storage as st
+        from datetime import datetime as _dt, timedelta as _td
+        from .dingtalk import CST as _CST
+        per = per if per in (20, 50, 100) else 20
+        ign_days, rep_days = _private_retention(app_ctx.cfg)
+        cutoff = (_dt.now(_CST) - _td(days=ign_days)).strftime("%Y-%m-%d")
+        collect_on = bool(app_ctx.cfg.dingtalk.get("private_collect", True))
+        total = db.one(f"SELECT COUNT(DISTINCT m.group_name) c FROM messages m "
+                       f"WHERE {PRIVATE_FILTER}")["c"]
+        rows = db.q("SELECT m.group_name AS sess, COUNT(*) AS msg_cnt, "
+                    "MAX(m.received_at) AS last_at, "
+                    "MAX(CASE WHEN m.conversation_type='private' THEN 1 ELSE 0 END) AS is_priv, "
+                    "SUM(CASE WHEN m.run_id IS NULL THEN 1 ELSE 0 END) AS unanalyzed "
+                    f"FROM messages m WHERE {PRIVATE_FILTER} GROUP BY m.group_name "
+                    f"ORDER BY last_at DESC LIMIT ? OFFSET ?",
+                    per, (max(1, page_n) - 1) * per)
+        pend, expd, concl = {}, {}, {}
+        for r in db.q("SELECT m.group_name AS sess, ae.ts AS ts FROM auth_exec ae "
+                      "JOIN messages m ON ae.run_id=m.run_id "
+                      f"WHERE ae.exec_result='pending_reply' AND {PRIVATE_FILTER}"):
+            box = expd if (r["ts"] or "")[:10] < cutoff else pend
+            box[r["sess"]] = box.get(r["sess"], 0) + 1
+        for r in db.q("SELECT m.group_name AS sess, ae.payload FROM auth_exec ae "
+                      "JOIN messages m ON ae.run_id=m.run_id "
+                      f"WHERE {PRIVATE_FILTER} AND ae.action_type='message_write' "
+                      "ORDER BY ae.id DESC LIMIT 300"):
+            if r["sess"] not in concl:
+                try:
+                    concl[r["sess"]] = (json.loads(r["payload"] or "{}") or {}).get("summary") or ""
+                except Exception:
+                    concl[r["sess"]] = ""
+        cards = ""
+        for s in rows:
+            sess = s["sess"]
+            name = sess[len("私聊:"):] if sess.startswith("私聊:") else sess
+            typ = ("<span style='background:#7c3aed;border-radius:4px;padding:1px 8px'>私聊</span>"
+                   if s["is_priv"] else
+                   "<span style='background:#22303a;border-radius:4px;padding:1px 8px'>@我群</span>")
+            lm = db.one("SELECT source_text FROM messages WHERE group_name=? "
+                        "ORDER BY received_at DESC, rowid DESC LIMIT 1", sess)
+            preview = rdr.esc((lm["source_text"] or "") if lm else "")[:80]
+            p_cnt, e_cnt = pend.get(sess, 0), expd.get(sess, 0)
+            stat = (f"<span class='{'warn' if p_cnt else 'ok'}'>待回复 {p_cnt}</span>"
+                    + (f" · <span class='err'>已过期 {e_cnt}</span>" if e_cnt else "")
+                    + f" · 未分析 {s['unanalyzed']}")
+            cards += (
+                f"<div class='card' style='cursor:pointer' "
+                f"onclick=\"location.href='{_sess_href(sess)}'\">"
+                f"<div style='display:flex;gap:10px;align-items:center;flex-wrap:wrap'>"
+                f"{typ}<b style='font-size:14px'>{rdr.esc(name)}</b>"
+                f"<span style='color:#9fb3c0;font-size:12px'>{s['msg_cnt']} 条 · "
+                f"{rdr.esc((s['last_at'] or '')[5:16].replace('T', ' '))}</span></div>"
+                f"<div style='margin-top:6px;font-size:13px;color:#9fb3c0'>最近：{preview}</div>"
+                f"<div style='margin-top:4px;font-size:12px'>{stat}</div>"
+                + (f"<div style='margin-top:4px;font-size:12px;color:#7ee7b0'>最近结论："
+                   f"{rdr.esc((concl.get(sess) or '')[:100])}</div>"
+                   if concl.get(sess) else "") + "</div>")
+        usage = st.private_usage(db)
+        kb = usage["bytes"] / 1024
+        usage_txt = (f"占用约 {kb / 1024:.1f} MB" if kb > 1024 else f"占用约 {kb:.0f} KB")
+        head = ("<h2>私聊与@我 收件箱</h2>"
+                "<p>私聊采集：<b class='" + ("ok" if collect_on else "err") + "'>"
+                + ("已开启" if collect_on else "未开启") + "</b></p> "
+                + "<button onclick=\"pvtToggle()\">"
+                + ("关闭" if collect_on else "开启") + "私聊采集</button> ")
+        if not collect_on:
+            head += ("<div class='card'><p class='warn'>私聊采集未开启：新私聊消息不再采集与分析"
+                     "（仅采集关键词命中的工作相关私聊），历史会话数据仍可查看。</p></div>")
+        head += (f"<p style='color:#9fb3c0;font-size:12px'>会话 {total} · 消息 {usage['messages']} · "
+                 f"待回复 {sum(pend.values())} · {usage_txt}。私聊与@我的分析结论在授权发送前"
+                 "只呈现不发送；闲聊（未命中工作关键词）只记录不分析。</p>")
+        head += (f"<p><button class='gray' onclick=\"pvtCleanup()\">清理过期未采纳"
+                 f"（忽略/超期 &gt;{ign_days} 天，已回复保留 {rep_days} 天）</button></p>")
+        js = """<script>
+async function pvtToggle(){try{
+const r=await fetch('/api/settings/private_collect_toggle',{method:'POST'});
+const j=await r.json();if(j.error)throw new Error(j.error);
+alert('已'+(j.private_collect?'开启':'关闭')+'私聊采集');location.reload();
+}catch(e){alert('操作失败：'+e.message)}}
+async function pvtCleanup(){try{
+let r=await fetch('/api/private/cleanup_preview');let j=await r.json();
+if(j.error)throw new Error(j.error);
+if(!confirm('清理过期未采纳数据：忽略/超期草稿 '+j.stale_runs+' 个会话、未分析闲聊 '
++j.irrelevant_messages+' 条（超 '+j.ignored_days+' 天）；已回复结论保留 '+j.replied_days
++' 天，待处理草稿不受影响。确认清理？'))return;
+r=await fetch('/api/private/cleanup',{method:'POST'});j=await r.json();
+if(j.error)throw new Error(j.error);alert('已清理 '+(j.messages)+' 条消息');location.reload();
+}catch(e){alert('清理失败：'+e.message)}}
+</script>"""
+        body = head + _pager("/private", {}, total, per, page_n) + (
+            cards or "<p style='color:#9fb3c0'>暂无会话。</p>") + js
+        return page(body)
+
+    @app.get("/private/conv", response_class=HTMLResponse)
+    def private_conv(sess: str = "", page_n: int = 1, per: int = 20):
+        """会话详情：消息流 + 每条消息的分析结论（结论/依据/触发的 skill）+ 状态机。"""
+        from . import render as rdr
+        if not sess:
+            return page("<h2>私聊与@我 收件箱</h2><p class='err'>缺少会话参数。</p>")
+        per = per if per in (20, 50, 100) else 20
+        total = db.one("SELECT COUNT(*) c FROM messages WHERE group_name=?", sess)["c"]
+        rows = db.q("SELECT * FROM messages WHERE group_name=? "
+                    "ORDER BY received_at DESC, rowid DESC LIMIT ? OFFSET ?",
+                    sess, per, (max(1, page_n) - 1) * per)
+        run_ids = [m["run_id"] for m in rows if m["run_id"]]
+        status_map = _private_status_map(db, app_ctx.cfg, run_ids)
+        runs = {r["run_id"]: dict(r) for r in (
+            db.q(f"SELECT run_id, status, report_path, trigger_type FROM runs "
+                 f"WHERE run_id IN ({','.join('?' * len(run_ids))})", *run_ids)
+            if run_ids else [])}
+        drafts = {}
+        for r in (db.q(f"SELECT * FROM auth_exec WHERE run_id IN "
+                       f"({','.join('?' * len(run_ids))}) AND action_type='message_write' "
+                       f"ORDER BY id", *run_ids) if run_ids else []):
+            drafts[r["run_id"]] = r  # 同 run 多条草稿取最新（id 最大）
+        is_priv = sess.startswith("私聊:")
+        name = sess[len("私聊:"):] if is_priv else sess
+        items = ""
+        for m in rows:
+            m = dict(m)
+            if m["run_id"] is None and m["matched_rule"] == "private_irrelevant":
+                stat, cls = "未分析（闲聊）", "err"
+            elif m["run_id"]:
+                stat, cls = status_map.get(m["run_id"], ("已分析", "ok"))
+            else:
+                stat, cls = "已记录", "warn"
+            block = ""
+            if m["run_id"]:
+                ru = runs.get(m["run_id"]) or {}
+                d = drafts.get(m["run_id"])
+                rp = ru.get("report_path")
+                rep_link = (f"<a style='color:#7ee7b0;font-size:12px' "
+                            f"href='/reports/view?p={rdr.esc(rp)}'>查看报告</a>" if rp else "")
+                skills = ""
+                if rp:
+                    try:
+                        side = json.load(open(os.path.join(app_ctx.cfg.workspace,
+                                                            rp[:-3] + ".json"),
+                                              encoding="utf-8"))
+                        su = side.get("skills_used") or []
+                        if su:
+                            skills = ("<div style='font-size:11px;color:#9fb3c0'>触发 skill："
+                                      + "、".join(rdr.esc(x) for x in su[:6]) + "</div>")
+                    except Exception:
+                        pass
+                if d is not None:
+                    try:
+                        pl = json.loads(d["payload"] or "{}") or {}
+                    except Exception:
+                        pl = {}
+                    ev = "".join(f"<div style='font-size:11px;color:#9fb3c0'>- ["
+                                 f"{rdr.esc(a.get('severity'))}] {rdr.esc(a.get('summary'))}</div>"
+                                 for a in (pl.get("anomalies") or [])[:5])
+                    pending = d["exec_result"] == "pending_reply"
+                    actions = ""
+                    if pending:
+                        actions = (
+                            f"<textarea id='ed_{d['id']}' rows='3' style='width:100%;margin-top:6px;"
+                            f"background:#0f1417;color:#e6edf3;border:1px solid #22303a;"
+                            f"border-radius:6px;font-size:12px'>"
+                            f"{rdr.esc(pl.get('markdown', ''))}</textarea>"
+                            f"<div style='margin-top:6px;display:flex;gap:8px;flex-wrap:wrap'>"
+                            f"<button style='font-size:11px;padding:1px 8px' "
+                            f"onclick='saveReply({d['id']})'>保存编辑</button>"
+                            f"<button style='font-size:11px;padding:1px 8px' "
+                            f"onclick='sendReply({d['id']})'>发送回复</button>"
+                            f"<button class='red' style='font-size:11px;padding:1px 8px' "
+                            f"onclick='rejectReply({d['id']})'>丢弃</button></div>")
+                    elif pl.get("markdown"):
+                        actions = ("<details style='margin-top:4px'><summary style='cursor:"
+                                   "pointer;color:#9fb3c0;font-size:12px'>回复内容</summary>"
+                                   f"<pre>{rdr.esc(pl.get('markdown', '')[:600])}</pre></details>")
+                    block = (f"<div style='margin-top:6px;border-left:2px solid #22303a;"
+                             f"padding-left:8px'><div style='font-size:12px'>结论："
+                             f"{rdr.esc(pl.get('summary') or ru.get('status') or '-')}</div>"
+                             f"{ev}{skills}{actions}"
+                             f"<div style='margin-top:4px;font-size:12px'>{rep_link}</div></div>")
+            items += (
+                f"<div class='card' style='padding:10px'>"
+                f"<div style='display:flex;gap:10px;align-items:center;flex-wrap:wrap'>"
+                f"<b style='font-size:13px'>{rdr.esc(m['sender'])}</b>"
+                f"<span class='{cls}' style='font-size:12px'>{stat}</span>"
+                f"<span style='color:#9fb3c0;font-size:12px'>"
+                f"{rdr.esc((m['received_at'] or '')[5:16].replace('T', ' '))}</span></div>"
+                f"<pre style='margin-top:4px'>{rdr.esc(m['source_text'] or '')}</pre>"
+                f"{block}</div>")
+        pend_ids = [d["id"] for d in drafts.values() if d["exec_result"] == "pending_reply"]
+        back = "<a href='/private'>← 返回收件箱</a>"
+        js = """<script>
+async function jfetch(u,opt){const r=await fetch(u,opt);if(!r.ok)throw new Error('HTTP '+r.status);return r.json()}
+async function sendReply(id){if(!confirm('确认发送回复？'))return;try{
+let j=await jfetch('/api/auth_exec/'+id+'/send_reply',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
+if(j.confirm){if(!confirm(j.confirm))return;
+j=await jfetch('/api/auth_exec/'+id+'/send_reply',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({force:true})});}
+alert(j.result||('失败：'+(j.error||'未知错误')));location.reload()}catch(e){alert('发送失败：'+e.message)}}
+async function rejectReply(id){if(!confirm('确认丢弃该回复？'))return;try{
+const j=await jfetch('/api/auth_exec/'+id+'/reject_reply',{method:'POST'});
+alert(j.result||('失败：'+(j.error||'未知错误')));location.reload()}catch(e){alert('操作失败：'+e.message)}}
+async function saveReply(id){const t=document.getElementById('ed_'+id);try{
+const j=await jfetch('/api/auth_exec/'+id+'/edit_reply',{method:'POST',headers:{'Content-Type':'application/json'},
+body:JSON.stringify({markdown:t.value})});alert(j.ok?'已保存修改':'失败：'+(j.error||''))}catch(e){alert('保存失败：'+e.message)}}
+async function replyAll(n){if(!n)return;if(!confirm('批量发送本会话全部 '+n+' 条待回复？'))return;try{
+const sess=decodeURIComponent(new URLSearchParams(location.search).get('sess'));
+const j=await jfetch('/api/private/reply_all',{method:'POST',headers:{'Content-Type':'application/json'},
+body:JSON.stringify({sess:sess})});
+alert(j.error||('已发送 '+j.sent+'/'+j.total+' 条'));location.reload()}catch(e){alert('发送失败：'+e.message)}}
+</script>"""
+        body = (f"<h2>{'私聊' if is_priv else '@我群'}：{rdr.esc(name)}"
+                f"<span style='font-size:12px;color:#9fb3c0'> · {total} 条消息</span></h2>"
+                f"<p>{back} "
+                f"<button {'disabled' if not pend_ids else ''} onclick=\"replyAll({len(pend_ids)})\">"
+                f"回复全部待回复（{len(pend_ids)}）</button></p>"
+                + _pager("/private/conv", {"sess": sess}, total, per, page_n)
+                + (items or "<p style='color:#9fb3c0'>该会话暂无消息。</p>") + js)
+        return page(body)
+
+    @app.post("/api/settings/private_collect_toggle")
+    def private_collect_toggle():
+        import yaml as _yaml
+        p = os.path.join(app_ctx.cfg.workspace, "config", "agent.yaml")
+        try:
+            with open(p, encoding="utf-8") as f:
+                agent = _yaml.safe_load(f) or {}
+        except Exception as e:
+            return {"error": f"agent.yaml 读取失败：{e}"[:200]}
+        dt = agent.setdefault("dingtalk", {})
+        new = not bool(dt.get("private_collect", True))
+        dt["private_collect"] = new
+        with open(p, "w", encoding="utf-8") as f:
+            _yaml.safe_dump(agent, f, allow_unicode=True, sort_keys=False)
+        _reload()
+        db.audit("dingtalk", "private_collect_" + ("on" if new else "off"), "",
+                 "PRD V5 #5 收件箱开关")
+        return {"private_collect": new}
+
+    @app.post("/api/private/reply_all")
+    async def private_reply_all(request: Request):
+        """批量发送某会话的全部待回复草稿：逐条走 send_reply；含不确定表述的草稿
+        跳过不发送（与单发的二次确认安全网一致，无任何绕过路径）。"""
+        from .pipeline import UNCERTAIN_MARKERS
+        try:
+            data = await request.json()
+        except Exception:
+            data = {}
+        sess = str(data.get("sess") or "")
+        if not sess:
+            return {"error": "缺少会话参数"}
+        rows = db.q("SELECT ae.id, ae.payload FROM auth_exec ae "
+                    "JOIN messages m ON ae.run_id=m.run_id "
+                    "WHERE ae.exec_result='pending_reply' AND m.group_name=? ORDER BY ae.id",
+                    sess)
+        sent, skipped = 0, []
+        for r in rows:
+            try:
+                pl = json.loads(r["payload"] or "{}") or {}
+            except Exception:
+                pl = {}
+            text = str(pl.get("markdown", "")) + str(pl.get("summary", ""))
+            hit = next((m for m in UNCERTAIN_MARKERS if m in text), None)
+            if hit:
+                skipped.append({"id": r["id"], "reason": f"结论含不确定表述「{hit}」"})
+                continue
+            try:
+                out = app_ctx.pipeline.send_reply(r["id"])
+                if out and out[1]:
+                    sent += 1
+            except Exception as e:
+                db.audit("ui", "reply_all_error", sess, repr(e)[:200])
+        db.audit("dingtalk", "reply_all_sent", sess, f"{sent}/{len(rows)}", None)
+        return {"sent": sent, "total": len(rows), "skipped": skipped}
+
+    @app.get("/api/private/cleanup_preview")
+    def private_cleanup_preview_api():
+        from . import storage as st
+        ign_days, rep_days = _private_retention(app_ctx.cfg)
+        try:
+            return st.private_cleanup_preview(db, ign_days, rep_days)
+        except Exception as e:
+            return {"error": str(e)[:200]}
+
+    @app.post("/api/private/cleanup")
+    def private_cleanup_api():
+        from . import storage as st
+        ign_days, rep_days = _private_retention(app_ctx.cfg)
+        try:
+            out = st.cleanup_private(db, ign_days, rep_days)
+        except Exception as e:
+            return {"error": str(e)[:200]}
+        out["messages"] += out.pop("irrelevant_messages", 0)
+        return out
 
     @app.get("/skills", response_class=HTMLResponse)
     def skills_page():

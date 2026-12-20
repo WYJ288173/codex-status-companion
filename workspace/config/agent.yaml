@@ -10,6 +10,8 @@ dingtalk:
   webhook_secret: ''
   listen_all: true
   owner_name: 华扬
+  # 私聊采集（PRD V5 #5 / Q3 默认开）：仅采集关键词命中的工作相关私聊，闲聊只记录；授权前不发送
+  private_collect: true
   reply_on_normal: true
   # dws 鉴权看护：启动/每日检查 profiles.json，鉴权过期或剩余不足 renew_days 时自动拉起 dws auth login
   auth_renew_days: 5
@@ -57,6 +59,9 @@ storage:
   evidence_days: 30
   audit_days: 180
   analysis_days: 3
+  # 私聊收件箱手动清理保留期（Q4）：未采纳/过期 30 天可清，已回复结论保留 90 天
+  private_ignored_days: 30
+  private_replied_days: 90
   archive_months: 6
   purge_months: 12
 solutions:

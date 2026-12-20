@@ -288,3 +288,48 @@
   （dev_requests Phase 1 一键建 Aone 需求，Q1 项目空间/指派人）、清理保留期 Q4。
 - 批次三：模式 C 退改套件四步编排（Q2 确认粒度）。
 - engine 侧 qodercli-task / qodercli-task-write profile 待批次二按技术方案落地。
+
+# 交接存档追加（2026-12-20 · PRD-V5 批次二：私聊与@我收件箱 #5）
+
+## 背景
+- 用户决策：Q3 私聊采集默认开启；Q4 ignored/expired 30 天可清理、replied 保留 90 天；
+  Q1（批次三用）交通-退改需求履约空间 + 指派本人；Q2 留批次四单独确认。
+- 目标：私聊与@我问题统一收件箱、结论状态机、授权前零发送红线、手动清理防存储膨胀。
+
+## 已交付（v19 49 项 + 全量回归 v1-v18 全绿）
+1. 【采集默认开】dingtalk.poll_once：private_collect 缺省 True（Q3），
+   /private 页一键开关（agent.yaml 持久化 + _reload 热生效 + 审计 on/off）。
+2. 【/private 收件箱】私聊 + @我群消息统一聚合：会话卡片（类型徽标/消息数/最近时间/
+   待回复·已过期·未分析计数/最近结论）、占用统计（条数+估算体积）、
+   采集开关引导态、清理入口（预览→确认→执行）、统一分页（_pager）。
+3. 【/private/conv 详情】消息流（时间/发送者/原文/结论/依据/触发 skill）+
+   状态机徽标（待回复/已回复/已忽略/已过期/未分析（闲聊）/无发送通道）+
+   逐条草稿编辑（保存/发送/丢弃）+「回复全部待回复（N）」批量入口 + 报告链接。
+4. 【状态机】new→analyzed→replied/ignored/expired；expired 渲染期计算
+   （pending_reply 超 ignored_days 即视为过期，不写库、无后台任务）。
+5. 【红线：授权前不发送】@我正常结论从 V11 自动回复改为生成待回复草稿
+   （PRD §5.2 已批准的行为变化）；批量回复对含不确定表述（疑似/待确认/无法确认/
+   建议）的草稿一律跳过并列明原因，无任何绕过路径。
+6. 【存储分层】cleanup_analysis（3 天自动清扫）豁免私聊：dingtalk_private run
+   及关联行、conversation_type='private' 消息不删；cleanup_private 手动清理
+   （30/90 天）：ignored/expired/未分析闲聊超 30 天可删、replied 保留 90 天、
+   等待处理草稿永不删；private_cleanup_preview 预览；均写审计。
+7. 【顺带修复 V14 真实缺陷】_process_private 原先预插 run+message 后
+   _analyze_items 又建第二个 run，INSERT OR IGNORE 使消息挂靠永远 running 的
+   前者（每条私聊留一个孤儿 running run）。现统一由 _analyze_items 落库，
+   消息补 conversation_type/conversation_id/reply_target 三字段。
+
+## 测试与验证
+- tests/test_v19_private_inbox.py（49 项）：采集默认开/显式关、私聊工作咨询进分析、
+  闲聊只记录、授权前零投递（私聊+@我）、收件箱/详情页渲染、expired 渲染、
+  批量回复跳过不确定→正常发送→状态置已回复、toggle 持久化+热生效+引导态、
+  cleanup_analysis 豁免、cleanup_private 边界矩阵（31 天三类删/10 天两类留/
+  闲聊 31 删 5 留）、预览与页面 API。
+- 全量回归 v1-v18 全绿（pipeline @我草稿化与 storage 豁免守卫验证无存量破坏）。
+- 修复 webapp 新页面闭包 cfg 陈旧问题：_reload() 后 /private 读 app_ctx.cfg
+  （与既有 listen_all 显示同一模式）。
+
+## 遗留与下一步
+- 批次三（开发集成 Phase 1）：skillrunner + 模式 B + dev_requests 一键建 Aone 需求
+  （Q1：交通-退改需求履约空间 + 指派本人，页面单次可改）；engine qodercli-task profiles。
+- 批次四：模式 C 四步编排（Q2 确认粒度单独确认）。

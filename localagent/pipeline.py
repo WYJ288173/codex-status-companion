@@ -281,13 +281,16 @@ class Pipeline:
                         if g.get("name") == msg["group"]), "") or ""
         for it in items:
             m = it["msg"]
+            # 私聊消息带 conv 字段；群消息按 groups 配置反查（保持既有行为）
+            conv_type = m.get("conv_type") or "group"
+            it_conv_id = (m.get("conv_id") if conv_type == "private" else conv_id) or ""
             db.insert("messages", ignore=True, msg_id=m["msg_id"], group_name=m["group"],
                       sender=m["sender"], received_at=it["arrived_at"],
                       msg_time=m.get("msg_time") or None,
                       matched_entry_id=it["entry"]["id"], matched_rule=it["rule_hit"],
                       run_id=run_id, source_text=m["text"], parsed_json=it["audit_json"],
-                      conversation_type="group", conversation_id=conv_id,
-                      reply_target=m["group"])
+                      conversation_type=conv_type, conversation_id=it_conv_id,
+                      reply_target=m.get("reply_target") or m["group"])
             db.audit("dingtalk", "msg_matched", m["group"], it["rule_hit"], run_id)
         if batched:
             db.audit("dingtalk", "alert_batch_analyzed", msg["group"],
@@ -396,6 +399,25 @@ class Pipeline:
                                        ensure_ascii=False))
                     self.db.audit("dingtalk", "reply_pending", msg["group"],
                                   "private_normal", run_id)
+                elif trigger == "dingtalk_at_me":
+                    # PRD V5 #5 红线：@我结论授权前只呈现不发送——正常结论同样生成草稿
+                    # （门禁 auto_reply 放行的场景仍按门禁发送，见上方 sent 分支）
+                    md_n = self._build_normal_markdown(result, text, recv_n)
+                    self.db.insert("auth_exec",
+                                   entry_id=(g["entry"]["id"] if g else "dingtalk-write-reply"),
+                                   run_id=run_id, action_type="message_write", matched=1,
+                                   reject_reason="@我结论默认不自动发送，请人工确认",
+                                   exec_result="pending_reply", ts=now(),
+                                   payload=json.dumps(
+                                       {"group": msg["group"], "markdown": md_n,
+                                        "reply_channel": "group",
+                                        "reply_target": msg.get("reply_target") or msg["group"],
+                                        "run_id": run_id, "alert_type": "at_me_qa",
+                                        "summary": result.get("summary", ""), "anomalies": [],
+                                        "gate": (g or {}).get("gate_meta", {})},
+                                       ensure_ascii=False))
+                    self.db.audit("dingtalk", "reply_pending", msg["group"],
+                                  "at_me_normal", run_id)
                 else:
                     self._reply_normal(msg["group"], result, run_id, text, received_at=recv_n)
         else:
@@ -692,19 +714,9 @@ class Pipeline:
                       reply_target=reply_target)
             db.audit("dingtalk", "private_irrelevant", msg["group"], text[:80], None)
             return {"handled": False, "reason": "private_irrelevant"}
-        run_id = new_id("run")
-        db.insert("runs", run_id=run_id, task_id="private-direct",
-                  trigger_type="dingtalk_private",
-                  source=msg["group"], status="running", engine=None, engine_version=None,
-                  started_at=now(), finished_at=None, report_path=None, error_msg=None,
-                  source_text=text)
-        db.insert("messages", ignore=True, msg_id=msg["msg_id"], group_name=msg["group"],
-                  sender=sender, received_at=now(), msg_time=msg.get("msg_time") or None,
-                  matched_entry_id="private-direct", matched_rule="private_direct",
-                  run_id=run_id, source_text=text,
-                  conversation_type="private", conversation_id=conv_id,
-                  reply_target=reply_target)
-        db.audit("dingtalk", "private_matched", msg["group"], text[:80], run_id)
+        # 消息与 run 统一由 _analyze_items 落库（带私聊会话字段），
+        # 此处不预插入：避免出现双 run（消息指向孤儿 running run、草稿挂在分析 run）
+        db.audit("dingtalk", "private_matched", msg["group"], text[:80], None)
         item = {"msg": msg, "entry": {"id": "private-direct"}, "rule_hit": "private_direct",
                 "trigger": "dingtalk_private", "source": "private_qa", "parsed": None,
                 "audit_parsed": None, "audit_json": None, "codes": [], "matched_sols": [],
