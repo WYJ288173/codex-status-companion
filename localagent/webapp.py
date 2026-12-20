@@ -95,6 +95,72 @@ def _dev_draft(db, cfg, run_id):
     return title, "\n".join(lines)
 
 
+# 模式 C（PRD V5 #2 Phase 2 / Q2 决策）：退改开发套件四步编排，每步暂停等确认。
+# 止步于「计划就绪」，不碰业务代码；branch 步为 write，独立走 auth_exec 授权。
+SUITE_STEPS = [
+    ("brainstorm", "change-refund-tech-brainstorm", "read", "影响评估"),
+    ("design", "change-refund-tech-design", "read", "技术方案"),
+    ("branch", "change-refund-branch-prep", "write", "开发分支"),
+    ("plan", "change-refund-plan-writing", "read", "实施计划"),
+]
+# plan 双写 n（planning/planned），不能用简单 key+ed/+ing 拼接
+_SUITE_DONE = {"brainstorm": "brainstormed", "design": "designed",
+               "branch": "branched", "plan": "planned"}
+_SUITE_ING = {"brainstorm": "brainstorming", "design": "designing",
+              "branch": "branching", "plan": "planning"}
+
+
+def _suite_next_step(current_step):
+    """由 current_step 推导下一步（返回 SUITE_STEPS 元组或 None）。
+    done/suite_ready → brainstorm；<step>ed → 下一步；planned → None（计划就绪）。"""
+    if current_step in (None, "", "done", "suite_ready", "suite_failed"):
+        return SUITE_STEPS[0]
+    if current_step.endswith("ing"):  # 执行中不允许再推进
+        return None
+    for i, (key, _skill, _risk, _name) in enumerate(SUITE_STEPS):
+        if current_step == _done_state(key):
+            return SUITE_STEPS[i + 1] if i + 1 < len(SUITE_STEPS) else None
+    return None
+
+
+def _done_state(key):
+    return _SUITE_DONE.get(key, key + "ed")
+
+
+def _ing_state(key):
+    return _SUITE_ING.get(key, key + "ing")
+
+
+def _suite_instruction(key, req):
+    """四步任务指令（产物逐级传递：需求 → handoff → 方案 → 分支 → 计划）。"""
+    base = (f"需求标题：{req['title']}\n需求描述：\n{req['draft_md'] or ''}\n"
+            f"Aone 需求：{req['aone_url'] or '（未回写）'}")
+    if key == "brainstorm":
+        return ("基于以下需求做退改技术影响评估（tech-brainstorm）：评估业务合法性、"
+                "技术影响范围、代码可达性、外部依赖缺口，判断是否可进入技术方案设计，"
+                "产出 Tech Impact Handoff（作为 artifacts 文件/链接返回）。", base)
+    if key == "design":
+        return ("基于以下需求与影响评估 handoff 编写退改技术方案评审稿（tech-design："
+                "含项目背景/架构/时序/数据库/配置变更/监控/风险），"
+                "产出方案文档（作为 artifacts 文件/链接返回）。", base)
+    if key == "branch":
+        return ("基于以下需求与技术方案准备开发分支（branch-prep）：核验/创建专属 feature "
+                "分支并补齐 Aone CR/MR，产出分支名与 CR 链接（作为 artifacts 返回）。"
+                "此为写操作，仅准备分支与 CR，不修改业务代码。", base)
+    return ("基于以下需求、技术方案与开发分支拆分可执行实施计划（plan-writing："
+            "生成编码 task 列表），止步于计划就绪，不修改任何业务代码，"
+            "产出实施计划文档（作为 artifacts 返回）。", base)
+
+
+def _suite_ctx(req, prev_artifacts):
+    parts = [f"需求标题：{req['title']}", f"需求描述：\n{req['draft_md'] or ''}",
+             f"Aone 需求链接：{req['aone_url'] or ''}"]
+    if prev_artifacts:
+        parts.append("前序步骤产物（本步骤输入，须逐级传递使用）：\n"
+                     + json.dumps(prev_artifacts, ensure_ascii=False, indent=1))
+    return "\n".join(parts)
+
+
 def _private_status_map(db, cfg, run_ids):
     """run_id → (状态文案, 徽标class)。结论状态机：new → analyzed → replied / ignored / expired。
     expired 为渲染期计算：待回复草稿超过 ignored 保留期视为过期（不写库、无后台任务）。"""
@@ -1623,6 +1689,48 @@ alert(j.error||('已发送 '+j.sent+'/'+j.total+' 条'));location.reload()}catch
                          f"Aone 需求 {_e(r['aone_id'] or '')}</a> · "
                          f"<a style='color:#7ee7b0' href='/reports/view?p={_e(_report_path_of(r['source_run_id']))}'>"
                          f"分析报告</a></p>")
+                cur = r["current_step"] or "done"
+                body += "<div style='margin:8px 0;padding:8px;border:1px solid #2c3e50;" \
+                        "border-radius:6px'><b style='font-size:12px'>退改开发套件编排" \
+                        "（每步暂停等确认，止步于计划就绪，不碰业务代码）</b><ol " \
+                        "style='margin:8px 0 4px 20px;font-size:12px'>"
+                try:
+                    arts = json.loads(r["step_artifacts_json"] or "{}")
+                except Exception:
+                    arts = {}
+                if not isinstance(arts, dict):
+                    arts = {}  # Phase-1 回写为列表，非套件产物映射
+                for key, _skill, risk, name in SUITE_STEPS:
+                    ds, cs = _done_state(key), _ing_state(key)
+                    mark, c = "·", "#9fb3c0"
+                    if cur == ds:
+                        mark, c = "✓", "#7ee7b0"
+                    elif cur == cs:
+                        mark, c = "▶", "#f0c674"
+                    links = "".join(
+                        f" <a style='color:#7ee7b0;font-size:11px' href='{_e((a or {}).get('ref') or '#')}'>"
+                        f"[{_e((a or {}).get('name') or '产物')}]</a>"
+                        for a in (arts.get(key) or [])[:3])
+                    run_tag = "（执行中）" if cur == cs else ""
+                    body += (f"<li style='color:{c};margin:3px 0'>{mark} {name}"
+                             f"{run_tag}{links}</li>")
+                body += "</ol>"
+                if cur == "planned":
+                    body += ("<span class='ok'>计划就绪：四步编排完成，编码实施由你在"
+                             "Aone 需求侧接手</span>")
+                else:
+                    nxt = _suite_next_step(cur)
+                    if nxt is None and cur.endswith("ing"):
+                        body += "<span class='warn'>步骤执行中，请稍候…</span>"
+                    elif nxt is not None:
+                        key, _skill, risk, name = nxt
+                        btn = (f"执行下一步：{name}" +
+                               ("（写操作，需在授权清单独立授权）" if risk == "write" else ""))
+                        body += (f"<button onclick=\"suiteNext({r['id']})\">{btn}</button>")
+                if r["error"]:
+                    body += (f"<p class='err' style='font-size:12px;margin:4px 0'>"
+                             f"步骤失败（可重试）：{_e(r['error'])}</p>")
+                body += "</div>"
             else:
                 rows_md = _e(r["draft_md"] or "")
                 _t = _e(r["title"]).replace("'", "&#39;")
@@ -1662,6 +1770,13 @@ if(!confirm('确认后将以 skill aone-requirement-create 创建 Aone 需求（
 try{const j=await jfetch('/api/dev_request/'+id+'/confirm',{method:'POST',
 headers:{'Content-Type':'application/json'},
 body:JSON.stringify({title:t,draft_md:m,space:s,assignee:a})});
+if(j.error){alert('失败：'+j.error);return}
+alert(j.detail||'已提交');location.reload()}catch(e){alert('提交失败：'+e.message)}}
+async function suiteNext(id){
+const msg='执行退改开发套件下一步？读步骤将后台执行；写步骤（开发分支）仍需在授权清单独立授权。';
+if(!confirm(msg))return;
+try{const j=await jfetch('/api/dev_request/'+id+'/suite_next',{method:'POST',
+headers:{'Content-Type':'application/json'},body:'{}'});
 if(j.error){alert('失败：'+j.error);return}
 alert(j.detail||'已提交');location.reload()}catch(e){alert('提交失败：'+e.message)}}
 </script>"""
@@ -1727,6 +1842,87 @@ alert(j.detail||'已提交');location.reload()}catch(e){alert('提交失败：'+
         db.update("dev_requests", "id", rid, current_step="awaiting_auth")
         db.audit("dev", "request_confirmed", str(rid), out["status"], row["source_run_id"])
         return {"status": out["status"], "detail": out["detail"]}
+
+    def _suite_step_done(rid, key, contract):
+        """套件步骤完成回调（read 后台线程与 write 授权执行共用）：
+        成功 → current_step 推进到 <step>ed 并累积产物；失败 → 回退上一完成态
+        并记录 error（页面可重试该步骤）。"""
+        req = db.one("SELECT * FROM dev_requests WHERE id=?", rid)
+        if req is None:
+            return
+        name = next((n for k, _s, _r, n in SUITE_STEPS if k == key), key)
+        if contract.get("status") == "success":
+            try:
+                arts = json.loads(req["step_artifacts_json"] or "{}")
+            except Exception:
+                arts = {}
+            if not isinstance(arts, dict):
+                arts = {}  # Phase-1 回写为列表，套件产物重建映射
+            arts[key] = contract.get("artifacts") or []
+            db.update("dev_requests", "id", rid, current_step=_done_state(key),
+                      step_artifacts_json=json.dumps(arts, ensure_ascii=False), error=None)
+            db.audit("dev", "suite_step_done", key,
+                     (contract.get("summary") or "")[:200], req["source_run_id"])
+            try:
+                app_ctx.notifier.toast(f"套件步骤「{name}」完成，请到开发需求页确认下一步")
+            except Exception:
+                pass
+        else:
+            i = next((i for i, (k, *_r) in enumerate(SUITE_STEPS) if k == key), 0)
+            revert = _done_state(SUITE_STEPS[i - 1][0]) if i > 0 else "done"
+            db.update("dev_requests", "id", rid, current_step=revert,
+                      error=(contract.get("error") or "skill 执行失败")[:300])
+            db.audit("dev", "suite_step_failed", key,
+                     (contract.get("error") or "")[:200], req["source_run_id"])
+            try:
+                app_ctx.notifier.critical(f"套件步骤「{name}」失败，可到开发需求页重试")
+            except Exception:
+                pass
+
+    @app.post("/api/dev_request/{rid}/suite_next")
+    async def dev_request_suite_next(rid: int, request: Request):
+        """模式 C（Q2：每步暂停等确认）：推进套件下一步。read 步直接后台执行并
+        由回调推进状态；branch 步（write）落 pending_confirm 独立授权。"""
+        from . import skillrunner as srun
+        try:
+            await request.json()
+        except Exception:
+            pass
+        row = db.one("SELECT * FROM dev_requests WHERE id=?", rid)
+        if row is None:
+            return {"error": "需求不存在"}
+        if row["status"] != "created":
+            return {"error": "套件编排仅对已创建 Aone 需求的需求开放"}
+        cur = row["current_step"] or "done"
+        if cur in _SUITE_ING.values():
+            return {"error": "步骤执行中，请等待完成或到授权清单处理"}
+        nxt = _suite_next_step(cur)
+        if nxt is None:
+            return {"error": "已是计划就绪状态，套件编排完成（止步于计划，不碰业务代码）"}
+        key, skill, risk, name = nxt
+        instruction, _base = _suite_instruction(key, row)
+        try:
+            arts = json.loads(row["step_artifacts_json"] or "{}")
+        except Exception:
+            arts = {}
+        if not isinstance(arts, dict):
+            arts = {}  # Phase-1 回写为列表，不作为套件前序产物
+        ctx = _suite_ctx(row, arts)
+        db.update("dev_requests", "id", rid, current_step=_ing_state(key), error=None)
+        out = srun.submit_task(app_ctx.cfg, db, app_ctx.notifier, skill, instruction, ctx,
+                               str(rid), run_id=row["source_run_id"],
+                               extra={"dev_step": key} if risk == "write" else None,
+                               on_done=(lambda c, _k=key: _suite_step_done(rid, _k, c))
+                               if risk == "read" else None)
+        if out["status"] == "denied":
+            db.update("dev_requests", "id", rid, current_step=cur, error=out["detail"][:300])
+            return {"error": out["detail"]}
+        db.audit("dev", "suite_step_submitted", key, out["status"],
+                 row["source_run_id"])
+        detail = out["detail"]
+        if out["status"] == "pending_user":
+            detail = f"「{name}」为写操作，已生成待授权记录，请到授权清单确认执行"
+        return {"status": out["status"], "step": key, "detail": detail}
 
     @app.get("/skills", response_class=HTMLResponse)
     def skills_page():
@@ -1795,7 +1991,7 @@ alert(j.detail||'已提交');location.reload()}catch(e){alert('提交失败：'+
                       reject_reason="skill 任务后台执行中")
             db.audit("skill", "task_confirm_submitted", payload.get("skill", ""),
                      f"request={payload.get('request_id')}", row["run_id"])
-            if payload.get("request_id"):
+            if payload.get("request_id") and not payload.get("dev_step"):
                 db.exec("UPDATE dev_requests SET current_step='creating' WHERE id=?",
                         payload["request_id"])
 
@@ -1811,38 +2007,46 @@ alert(j.detail||'已提交');location.reload()}catch(e){alert('提交失败：'+
                     contract = {"status": "failed", "skill": pl.get("skill"), "summary": "",
                                 "artifacts": [], "next_hint": "", "error": str(ex)[:300]}
                 if contract.get("status") == "success":
-                    db.update("auth_exec", "id", eid, exec_result="executed", reject_reason="")
-                    url = next(((a or {}).get("ref") for a in contract.get("artifacts") or []
-                                if (a or {}).get("type") == "link"), "")
-                    if pl.get("request_id"):
-                        db.exec("UPDATE dev_requests SET status='created', aone_url=?, "
-                                "aone_id=?, error='', current_step='done', "
-                                "step_artifacts_json=? WHERE id=?",
-                                url, srun.aone_id_of(contract),
-                                json.dumps(contract.get("artifacts") or [], ensure_ascii=False),
-                                pl["request_id"])
-                    db.audit("skill", "dev_request_created", pl.get("skill", ""),
-                             url[:200], pl.get("run_id"))
-                    try:
-                        app_ctx.notifier.toast(f"Aone 需求已创建：{url}")
-                    except Exception:
-                        pass
+                    db.update("auth_exec", "id", eid, exec_result="executed",
+                              reject_reason="")
+                    if pl.get("dev_step"):
+                        # 模式 C（PRD V5 #2 批次四）：write 类套件步骤（branch）完成，
+                        # 只推进 current_step 与产物，不改 status（需求已 created）
+                        _suite_step_done(pl.get("request_id"), pl.get("dev_step"), contract)
+                    else:
+                        url = next(((a or {}).get("ref") for a in contract.get("artifacts") or []
+                                    if (a or {}).get("type") == "link"), "")
+                        if pl.get("request_id"):
+                            db.exec("UPDATE dev_requests SET status='created', aone_url=?, "
+                                    "aone_id=?, error='', current_step='done', "
+                                    "step_artifacts_json=? WHERE id=?",
+                                    url, srun.aone_id_of(contract),
+                                    json.dumps(contract.get("artifacts") or [], ensure_ascii=False),
+                                    pl["request_id"])
+                        db.audit("skill", "dev_request_created", pl.get("skill", ""),
+                                 url[:200], pl.get("run_id"))
+                        try:
+                            app_ctx.notifier.toast(f"Aone 需求已创建：{url}")
+                        except Exception:
+                            pass
                 else:
                     db.update("auth_exec", "id", eid, exec_result="failed",
                               reject_reason=(contract.get("error")
                                              or contract.get("status", ""))[:200])
-                    if pl.get("request_id"):
+                    if pl.get("dev_step"):
+                        _suite_step_done(pl.get("request_id"), pl.get("dev_step"), contract)
+                    elif pl.get("request_id"):
                         db.exec("UPDATE dev_requests SET status='failed', error=?, "
                                 "current_step='failed' WHERE id=?",
                                 (contract.get("error") or "skill 执行失败")[:300],
                                 pl["request_id"])
-                    db.audit("skill", "dev_request_failed", pl.get("skill", ""),
-                             (contract.get("error") or "")[:200], pl.get("run_id"))
-                    try:
-                        app_ctx.notifier.critical(
-                            f"skill 任务失败：{pl.get('skill')}，草稿保留可到开发需求页重试")
-                    except Exception:
-                        pass
+                        db.audit("skill", "dev_request_failed", pl.get("skill", ""),
+                                 (contract.get("error") or "")[:200], pl.get("run_id"))
+                        try:
+                            app_ctx.notifier.critical(
+                                f"skill 任务失败：{pl.get('skill')}，草稿保留可到开发需求页重试")
+                        except Exception:
+                            pass
 
             threading.Thread(target=_run_skill, args=(exec_id, payload),
                              daemon=True).start()

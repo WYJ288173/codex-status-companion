@@ -381,3 +381,71 @@
   brainstorm/design 串联）待用户单独确认。
 - task 档案引擎链降级（→codex）延后：codex 默认禁用（allow_fallback=false），
   当前失败显式报错可重试即可满足 PRD 验收。
+
+# 交接存档追加（2026-12-20 · PRD-V5 批次四：模式 C 退改开发套件四步编排）
+
+## 背景
+- 用户决策 Q2：四步每步暂停等用户确认（不自动串联）。
+- 目标（PRD V5 #2 Phase 2）：已创建 Aone 需求 → tech-brainstorm → tech-design →
+  branch-prep → plan-writing 四步编排，产物逐级传递；止步于「计划就绪」不碰业务代码；
+  branch（write）走 auth_exec 独立授权（授权前零引擎调用红线）。
+
+## 已交付（v21 53 项 + 全量回归 v1-v20 全绿）
+1. 【skillrunner 扩展】submit_task 增 extra（合并进授权 payload 携带 dev_step）与
+   on_done（read 后台执行完成回调，bg 异常也收敛为 failed 契约再回调）。
+2. 【webapp 模块级状态机】SUITE_STEPS（brainstorm/design/branch/plan，风险与
+   skill 名单来自 skill_policy.yaml：前三 read、branch write）；_SUITE_DONE/_SUITE_ING
+   状态映射（plan 双写 n：planning/planned，不能用 key+ed/+ing 拼接——v21 首跑抓出
+   planed 拼写缺陷后改为显式映射）；_suite_next_step（done/回退态→首步、<step>ed→
+   下一步、planned→None、ing 态不推进）；_suite_instruction（四步各自任务指令，
+   branch 声明只备分支不改业务代码、plan 声明止步于计划）；_suite_ctx（需求标题/
+   描述/Aone 链接 + 前序步骤产物 JSON 逐级传递）。
+3. 【/api/dev_request/{rid}/suite_next】推进一步：仅 status=created 开放；ing 态阻塞；
+   终态拒绝（「已是计划就绪」）；read 步 submit_task(on_done=_suite_step_done) 后台
+   执行；branch 步落 pending_confirm 独立授权（extra dev_step=branch），denied 回退。
+4. 【_suite_step_done 完成回调】read/write 共用：成功 → current_step=<step>ed +
+   产物入 step_artifacts_json 映射（Phase-1 列表产物兼容重建 dict）+ suite_step_done
+   审计 + toast；失败 → 回退上一完成态（brainstorm 失败回 done）+ error 留存可重试 +
+   suite_step_failed 审计 + critical。
+5. 【授权执行分支】auth_exec_confirm 的 _run_skill 增 dev_step 分支：branch 完成只
+   推进 current_step 与产物、不改 status（区别于 Phase-1 created 回写）；
+   Phase-1 creating 前置更新仅在无 dev_step 时生效；Phase-1 失败审计/提醒收进
+   elif 分支不与套件失败重复触发。
+6. 【/dev 页套件卡】created 行内嵌四步进度（✓/▶/· + 执行中标注）、完成步产物链接
+   （取 artifacts ref）、下一步按钮（write 步标注「需在授权清单独立授权」）、
+   计划就绪终态徽标（编码实施由用户在 Aone 侧接手）、步骤失败原因与可重试入口；
+   suiteNext JS（confirm 弹窗声明 read/write 语义）。
+
+## 测试与验证
+- tests/test_v21_suite_orchestration.py（53 项）：状态机推导矩阵（含 suite_failed
+  回退态）、三步指令与 ctx 产物传递断言、页面卡渲染（四步/按钮/止步声明）、
+  brainstorm/design read 后台直跑（只读档案+观测行+无授权记录+审计）、branch 落
+  pending_confirm（payload 携带 dev_step 与前序产物 ctx、授权前零引擎调用红线）、
+  授权→branched（task-write 档案、不改 status、产物入映射、auth executed）、plan→
+  planned 终态（拒绝再推进+页面徽标+无按钮）、失败注入→回退→error 留存→重试成功、
+  紧急开关拦截+回退、非 created 拒绝、执行中阻塞、四步各留观测行、Phase-1 列表
+  产物兼容。
+- 全量回归 v1-v20 全绿（v20 51 项确认 Phase-1 模式 B 链路无回归）。
+
+## 遗留与下一步
+- PRD V5 五项优化全部交付（#1 宠物弹窗修复-批次一 / #2 开发集成 Phase1+Phase2-批次三/四 /
+  #3 历史分页-批次一 / #4 Skill 名单页-批次二 / #5 私聊收件箱-批次二）。
+- 真实链路首次使用：mock=0 下四步实际执行（brainstorm/design/plan 走 qodercli-task
+  只读档、branch 走 task-write 档），建议首次全程盯执行与产物链接真实性。
+- 部署跟踪（PRD #2 Phase 2 提及的 Aone CR 状态跟踪）未做：CR 存在于 Aone 侧，
+  LocalAgent 无读取入口，待用户实际使用套件后再评估是否接入 aone-pipeline 类 skill。
+
+# 待真实验证事项（用户验收清单）
+
+> 以下事项代码与 mock 回归已全绿，但**尚未在 mock=0 生产链路真实执行**。
+> 用户后续主动使用验证通过后，自行删除对应条目。
+
+- [ ] **批次四 退改开发套件四步编排**（2026-12-20 记录）：/dev 页对已创建需求点
+  「执行下一步」，真实跑通 brainstorm → design → branch（含授权清单确认）→ plan
+  四步，确认每步产物链接真实可访问、失败可重试、止步于计划就绪。
+- [ ] **批次三 一键建 Aone 需求**（2026-12-19 记录）：真实链路 mock=0 下确认草稿 →
+  授权清单确认 → qodercli-task-write 实际执行 aone-requirement-create，Aone 空间
+  「交通-退改需求履约空间」建单成功且链接可访问（当前线上 dev_requests id=1 为
+  mock 链接，非真实建单）。
+- [ ] **批次二 私聊采集与分析**：真实私聊关键词命中 → 分析结论 → 收件箱草稿 →
+  授权回复全链路（部分已在日常使用中验证，剩授权回复发送链路）。

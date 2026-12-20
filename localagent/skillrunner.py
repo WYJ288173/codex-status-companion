@@ -131,11 +131,14 @@ async def run_task(cfg, db, skill, instruction, ctx_md, request_id, run_id=None)
     return contract
 
 
-def submit_task(cfg, db, notifier, skill, instruction, ctx_md, request_id, run_id=None):
+def submit_task(cfg, db, notifier, skill, instruction, ctx_md, request_id, run_id=None,
+                extra=None, on_done=None):
     """模式 B 提交入口（同步判定，授权前零外部调用）：
     - 未注册 skill → 拒绝（防幻觉）
     - write → 落 auth_exec pending_confirm + critical 提醒，返回 pending_user
     - read → 后台线程直接执行，返回 submitted
+    extra 合并进 auth_exec payload（模式 C 携带 dev_step 等）；on_done(contract)
+    在 read 后台执行完成时回调（模式 C 套件步骤状态推进）。
     返回 {"status": "pending_user"|"submitted"|"denied", "detail": …}。"""
     from . import skillregistry as sreg
     names = {s["name"] for s in sreg.scan()}
@@ -149,8 +152,8 @@ def submit_task(cfg, db, notifier, skill, instruction, ctx_md, request_id, run_i
             return {"status": "denied", "detail": "写操作紧急开关已开启，禁止触发"}
         payload = json.dumps({"step_type": "skill_task", "skill": skill,
                               "instruction": instruction, "ctx": ctx_md,
-                              "request_id": request_id, "run_id": run_id},
-                             ensure_ascii=False)
+                              "request_id": request_id, "run_id": run_id,
+                              **(extra or {})}, ensure_ascii=False)
         db.insert("auth_exec", entry_id=f"skill:{skill}", run_id=run_id,
                   action_type="skill_task", matched=1,
                   reject_reason="write 类 skill 授权前不执行，请在授权清单确认",
@@ -164,7 +167,18 @@ def submit_task(cfg, db, notifier, skill, instruction, ctx_md, request_id, run_i
 
     def _bg():
         import asyncio
-        asyncio.run(run_task(cfg, db, skill, instruction, ctx_md, request_id, run_id))
+        try:
+            contract = asyncio.run(run_task(cfg, db, skill, instruction, ctx_md,
+                                            request_id, run_id))
+        except Exception as e:
+            db.audit("skill", "task_bg_error", skill, str(e)[:200], run_id)
+            contract = {"status": "failed", "skill": skill, "summary": "",
+                        "artifacts": [], "next_hint": "", "error": str(e)[:300]}
+        if on_done is not None:
+            try:
+                on_done(contract)
+            except Exception as e:
+                db.audit("skill", "task_callback_error", skill, str(e)[:200], run_id)
 
     threading.Thread(target=_bg, daemon=True).start()
     return {"status": "submitted", "detail": f"{skill} 为只读风险，已后台执行"}
