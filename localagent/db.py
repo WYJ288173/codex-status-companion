@@ -30,6 +30,14 @@ CREATE TABLE IF NOT EXISTS evidence (
   file_path TEXT, created_at TEXT);
 CREATE TABLE IF NOT EXISTS conn_state (
   key TEXT PRIMARY KEY, value TEXT, updated_at TEXT);
+CREATE TABLE IF NOT EXISTS skill_invocations (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, run_id TEXT, request_id TEXT,
+  skill TEXT, mode TEXT, engine TEXT, status TEXT, duration_ms INTEGER,
+  prompt_digest TEXT, result_summary TEXT, artifacts_json TEXT, error TEXT);
+CREATE TABLE IF NOT EXISTS dev_requests (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, source_run_id TEXT,
+  title TEXT, draft_md TEXT, status TEXT, aone_url TEXT, aone_id TEXT,
+  current_step TEXT, step_artifacts_json TEXT, error TEXT);
 """
 
 

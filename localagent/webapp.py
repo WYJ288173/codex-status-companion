@@ -31,7 +31,7 @@ input,select{background:#0f1417;color:#e6edf3;border:1px solid #22303a;border-ra
 </style></head><body><header>
 <b style="color:#00c16a">●</b> <b>LocalAgent 管理页面</b>
 <a href="/">状态</a><a href="/history">历史记录</a><a href="/alerts">报警中心 {badge}</a>
-<a href="/replies">待回复工作台</a><a href="/private">私聊收件箱</a><a href="/skills">Skill 名单</a>
+<a href="/replies">待回复工作台</a><a href="/private">私聊收件箱</a><a href="/dev">开发需求</a><a href="/skills">Skill 名单</a>
 <a href="/reports">报告</a><a href="/authlist">授权清单</a><a href="/solutions">方案库</a><a href="/groups">钉群配置</a><a href="/audit">审计日志</a><a href="/storage">存储管理</a>
 </header><main>{body}</main><script>
 async function ignoreAll(kind,button,count){
@@ -55,6 +55,44 @@ PRIVATE_FILTER = "(m.conversation_type='private' OR m.matched_rule='at_me_direct
 def _private_retention(cfg):
     st = cfg.agent.get("storage", {})
     return int(st.get("private_ignored_days", 30)), int(st.get("private_replied_days", 90))
+
+
+def _dev_draft(db, cfg, run_id):
+    """由分析 run 结论生成 Aone 需求草稿（PRD V5 #2 Phase 1）：现象/根因/影响/证据，
+    纯本地组装零外部调用。返回 (title, markdown) 或 None。"""
+    run = db.one("SELECT run_id, report_path, source_text, source, started_at FROM runs "
+                 "WHERE run_id=?", run_id)
+    if run is None:
+        return None
+    alerts = db.q("SELECT severity, summary FROM alerts WHERE run_id=? "
+                  "ORDER BY created_at", run_id)
+    rep = None
+    if run["report_path"]:
+        try:
+            rep = json.load(open(os.path.join(cfg.workspace, run["report_path"][:-3] + ".json"),
+                                 encoding="utf-8"))
+        except Exception:
+            rep = None
+    rep = rep or {}
+    summary = rep.get("summary") or (alerts[0]["summary"] if alerts else
+                                     (run["source_text"] or "")[:60])
+    title = (f"[技术需求] {summary}" + (f"（{run['source']}）" if run["source"] else ""))[:90]
+    lines = ["## 现象"]
+    if alerts:
+        lines += [f"- [{a['severity']}] {a['summary']}" for a in alerts[:5]]
+    else:
+        lines.append((run["source_text"] or "")[:500])
+    lines.append("\n## 根因（分析结论）")
+    lines.append(rep.get("conclusion") or summary)
+    lines.append("\n## 影响范围")
+    anom = rep.get("anomalies") or []
+    lines += ([f"- [{a.get('severity')}] {a.get('summary')}" for a in anom[:8]]
+              or ["- 见分析报告"])
+    lines.append("\n## 证据摘录")
+    lines += [f"- 【{e.get('action')}】{e.get('finding')}（{e.get('source_ref', '')}）"
+              for e in (rep.get("evidence") or [])[:6]] or ["- 无取证记录"]
+    lines.append(f"\n来源：LocalAgent 分析报告 {run_id}（{run['started_at']}）")
+    return title, "\n".join(lines)
 
 
 def _private_status_map(db, cfg, run_ids):
@@ -441,6 +479,10 @@ await fetch('/api/settings/engine_fallback_toggle',{{method:'POST'}}).then(()=>l
             rs = db.q(sql + " ORDER BY a.created_at DESC LIMIT 300", *args)
             # run_id → pending_reply（auth_exec），供待确认行渲染「回复到钉群」按钮
             pr_by_run = {h["run_id"]: h for h in pr_rows if h.get("run_id")}
+            # run_id → 需求登记状态（PRD V5 #2 闭环标记/入口）
+            dev_by_run = {d["source_run_id"]: d for d in db.q(
+                "SELECT source_run_id, status, aone_url, aone_id FROM dev_requests "
+                "WHERE source_run_id IS NOT NULL ORDER BY id")}
             out = ""
             for a in rs:
                 at = alert_time_of(a["run_text"] or "")
@@ -461,6 +503,19 @@ await fetch('/api/settings/engine_fallback_toggle',{{method:'POST'}}).then(()=>l
                     if pr:
                         btns += f"<button onclick=\"sendReply({pr['id']})\">回复到钉群</button> "
                 btns += f"<button class='gray' onclick=\"reanalyze('{a['run_id']}')\">重新分析</button>"
+                dv = dev_by_run.get(a["run_id"])
+                if dv and dv["status"] == "created":
+                    btns += (f" <a style='color:#7ee7b0;font-size:12px' "
+                             f"href='{dv['aone_url']}' title='Aone 需求 {_esc(dv['aone_id'] or '')}'>"
+                             f"✅需求已登记</a>")
+                elif dv:
+                    st_cn = {"draft": "草稿待编辑", "confirmed": "待授权",
+                             "failed": "创建失败"}.get(dv["status"], dv["status"])
+                    btns += (f" <a style='color:#f59e0b;font-size:12px' href='/dev'>"
+                             f"需求·{st_cn}</a>")
+                else:
+                    btns += (f" <button class='gray' onclick=\"devReq('{a['run_id']}')\">"
+                             f"登记为需求</button>")
                 for c, req in sol_codes_for(a):
                     btns += (f" <button onclick=\"trigSol('{a['alert_id']}','{c}',"
                              f"{json.dumps(req)})\">触发方案</button>")
@@ -490,6 +545,9 @@ async function reanalyze(run){const note=prompt('分析哪里不准？补充你�
 const j=await jfetch('/api/reanalyze/'+run,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({note:note})});
 if(j.error){alert('失败：'+j.error);return}
 markRunning(run);setTimeout(()=>location.reload(),800)}catch(e){alert('触发失败：'+e.message)}}
+async function devReq(run){try{const j=await jfetch('/api/dev_request/create',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({run_id:run})});
+if(j.error){alert('登记失败：'+j.error);return}
+location.href='/dev'}catch(e){alert('登记失败：'+e.message)}}
 async function retryFailed(run){if(!confirm('对该失败任务发起重新分析？'))return;try{
 const j=await jfetch('/api/reanalyze/'+run,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({note:'失败重试'})});
 if(j.error){alert('失败：'+j.error);return}
@@ -1533,6 +1591,143 @@ alert(j.error||('已发送 '+j.sent+'/'+j.total+' 条'));location.reload()}catch
         out["messages"] += out.pop("irrelevant_messages", 0)
         return out
 
+    # ---------- 开发集成 Phase 1（PRD V5 #2）：登记为 Aone 需求 ----------
+    @app.get("/dev", response_class=HTMLResponse)
+    def dev_requests_page():
+        """开发需求页：报警→需求草稿→授权→Aone 链接闭环（模式 B 显式任务调用）。"""
+        from . import render as rdr
+        _e = rdr.esc
+        dvc = app_ctx.cfg.agent.get("dev", {})
+        space, assignee = dvc.get("aone_space", ""), dvc.get("aone_assignee", "")
+        rows = db.q("SELECT * FROM dev_requests ORDER BY id DESC LIMIT 100")
+        head = (f"<div class='card'><h2>开发需求（Aone 一键登记）</h2>"
+                f"<p style='font-size:12px;color:#9fb3c0'>流程：报警中心点「登记为需求」生成草稿 → "
+                f"本页编辑确认 → 授权清单确认执行 skill → Aone 链接回写。"
+                f"<b>确认草稿与授权之前零外部写。</b>默认项目空间「{_e(space)}」、指派 {_e(assignee)}（单次可改）。</p></div>")
+        parts = []
+        for r in rows:
+            st, cls = {"draft": ("草稿待编辑", "warn"), "confirmed": ("已确认·待授权", "warn"),
+                       "created": ("已创建", "ok"), "failed": ("失败可重试", "err"),
+                       }.get(r["status"], (r["status"], "warn"))
+            if r["current_step"] == "creating":
+                st, cls = "skill 执行中", "warn"
+            body = (f"<div class='card' id='dr_{r['id']}'><div style='display:flex;"
+                    f"justify-content:space-between;align-items:center'>"
+                    f"<b style='font-size:13px'>#{r['id']} <span class='{cls}'>{st}</span></b>"
+                    f"<span style='font-size:11px;color:#9fb3c0'>来源 run "
+                    f"<a style='color:#7ee7b0' href='/history?run={_e(r['source_run_id'] or '')}'>"
+                    f"{_e((r['source_run_id'] or '')[:20])}</a> · {r['ts']}</span></div>")
+            if r["status"] == "created":
+                body += (f"<p style='font-size:12px'>{_e(r['title'])}</p>"
+                         f"<p><a style='color:#7ee7b0' href='{_e(r['aone_url'] or '#')}'>"
+                         f"Aone 需求 {_e(r['aone_id'] or '')}</a> · "
+                         f"<a style='color:#7ee7b0' href='/reports/view?p={_e(_report_path_of(r['source_run_id']))}'>"
+                         f"分析报告</a></p>")
+            else:
+                rows_md = _e(r["draft_md"] or "")
+                _t = _e(r["title"]).replace("'", "&#39;")
+                if r["status"] in ("draft", "failed"):
+                    body += (f"<input id='dt_{r['id']}' style='width:100%;margin:6px 0' "
+                             f"value='{_t}'>"
+                             f"<textarea id='dm_{r['id']}' style='width:100%;height:140px'>"
+                             f"{rows_md}</textarea>"
+                             f"<div style='display:flex;gap:8px;margin:6px 0'>"
+                             f"<input id='ds_{r['id']}' value='{_e(space)}' placeholder='项目空间' style='flex:1'>"
+                             f"<input id='da_{r['id']}' value='{_e(assignee)}' placeholder='指派人' style='flex:1'>"
+                             f"</div><button onclick=\"devConfirm({r['id']})\">"
+                             f"{'重试并创建' if r['status'] == 'failed' else '确认并创建 Aone 需求'}</button>")
+                    if r["status"] == "failed":
+                        body += f"<p class='err' style='font-size:12px'>上次失败：{_e(r['error'] or '')}</p>"
+                else:
+                    body += (f"<p style='font-size:12px'>{_e(r['title'])}</p>"
+                             f"<p style='font-size:12px;color:#9fb3c0'>待授权执行 skill "
+                             f"<code>aone-requirement-create</code>：请到"
+                             f"<a style='color:#7ee7b0' href='/authlist'>授权清单</a>"
+                             f"确认执行（critical 提醒已发送）。</p>")
+            parts.append(body + "</div>")
+        inv = db.q("SELECT * FROM skill_invocations ORDER BY id DESC LIMIT 15")
+        tbl = "".join(f"<tr><td>{i['ts']}</td><td>{_e(i['skill'])}</td><td>{_e(i['engine'])}"
+                      f"</td><td>{_e(i['status'])}</td><td>{_e(i['result_summary'] or '')}"
+                      f"</td><td style='font-size:11px'>{_e(i['error'] or '')}</td></tr>"
+                      for i in inv)
+        parts.append("<div class='card'><h2>skill 调用观测（最近 15 次）</h2><table>"
+                     "<tr><th>时间</th><th>skill</th><th>引擎档案</th><th>状态</th>"
+                     f"<th>结果</th><th>错误</th></tr>{tbl}</table></div>")
+        js = """<script>
+async function jfetch(u,opt){const r=await fetch(u,opt);if(!r.ok)throw new Error('HTTP '+r.status);return r.json()}
+async function devConfirm(id){const t=document.getElementById('dt_'+id).value;
+const m=document.getElementById('dm_'+id).value;const s=document.getElementById('ds_'+id).value;
+const a=document.getElementById('da_'+id).value;
+if(!confirm('确认后将以 skill aone-requirement-create 创建 Aone 需求（写操作，仍需在授权清单二次确认）？'))return;
+try{const j=await jfetch('/api/dev_request/'+id+'/confirm',{method:'POST',
+headers:{'Content-Type':'application/json'},
+body:JSON.stringify({title:t,draft_md:m,space:s,assignee:a})});
+if(j.error){alert('失败：'+j.error);return}
+alert(j.detail||'已提交');location.reload()}catch(e){alert('提交失败：'+e.message)}}
+</script>"""
+        return page(head + "".join(parts) + js)
+
+    def _report_path_of(run_id):
+        r = db.one("SELECT report_path FROM runs WHERE run_id=?", run_id)
+        return r["report_path"] if r else ""
+
+    @app.post("/api/dev_request/create")
+    async def dev_request_create(request: Request):
+        """报警 run → 需求草稿（零外部写）：组装结论为标题/描述，落 draft 行。"""
+        try:
+            data = await request.json()
+        except Exception:
+            data = {}
+        run_id = str(data.get("run_id") or "")
+        draft = _dev_draft(db, app_ctx.cfg, run_id)
+        if draft is None:
+            return {"error": f"run {run_id} 不存在"}
+        if db.one("SELECT 1 FROM dev_requests WHERE source_run_id=? AND "
+                  "status IN ('draft','confirmed')", run_id):
+            return {"error": "该 run 已有进行中的需求草稿，请到开发需求页处理"}
+        title, md = draft
+        db.insert("dev_requests", ts=now(), source_run_id=run_id, title=title,
+                  draft_md=md, status="draft", aone_url=None, aone_id=None,
+                  current_step="draft", step_artifacts_json=None, error=None)
+        rid = db.one("SELECT id FROM dev_requests WHERE source_run_id=? AND status='draft'",
+                     run_id)["id"]
+        db.audit("dev", "request_draft_created", run_id, title[:150], run_id)
+        return {"id": rid, "title": title}
+
+    @app.post("/api/dev_request/{rid}/confirm")
+    async def dev_request_confirm(rid: int, request: Request):
+        """草稿确认 → 提交 skill 任务（write：落 pending_confirm，授权前零外部调用）。"""
+        from . import skillrunner as srun
+        try:
+            data = await request.json()
+        except Exception:
+            data = {}
+        row = db.one("SELECT * FROM dev_requests WHERE id=?", rid)
+        if row is None:
+            return {"error": "需求草稿不存在"}
+        if row["status"] == "created":
+            return {"error": "该需求已创建成功"}
+        title = str(data.get("title") or row["title"] or "").strip()[:90]
+        md = str(data.get("draft_md") or row["draft_md"] or "").strip()
+        space = str(data.get("space") or "").strip()
+        assignee = str(data.get("assignee") or "").strip()
+        if not title or not md:
+            return {"error": "标题与描述不能为空"}
+        db.update("dev_requests", "id", rid, title=title, draft_md=md,
+                  status="confirmed", current_step="submitted", error=None)
+        instruction = (f"在 Aone 项目空间「{space}」创建一条需求（工作项类型：需求），"
+                       f"指派给 {assignee}，标题：「{title}」。需求描述如下（可直接作为描述正文）：\n"
+                       f"{md[:4000]}")
+        out = srun.submit_task(app_ctx.cfg, db, app_ctx.notifier,
+                               "aone-requirement-create", instruction, md[:4000],
+                               str(rid), run_id=row["source_run_id"])
+        if out["status"] == "denied":
+            db.update("dev_requests", "id", rid, status="failed", error=out["detail"][:300])
+            return {"error": out["detail"]}
+        db.update("dev_requests", "id", rid, current_step="awaiting_auth")
+        db.audit("dev", "request_confirmed", str(rid), out["status"], row["source_run_id"])
+        return {"status": out["status"], "detail": out["detail"]}
+
     @app.get("/skills", response_class=HTMLResponse)
     def skills_page():
         """本机 Skill 名单（PRD V5 #4）：枚举 ~/.qoder/skills 及场景、风险分级、接入状态。"""
@@ -1591,6 +1786,68 @@ alert(j.error||('已发送 '+j.sent+'/'+j.total+' 条'));location.reload()}catch
                                                payload.get("plan_id"), payload.get("step_no"))
         if not ok:
             return {"error": reason}
+        if payload.get("step_type") == "skill_task":
+            # 模式 B（PRD V5 #2）：授权 write 类 skill 调用——此处是唯一解锁点，
+            # 授权前 submit_task 从不发起引擎调用；执行走独立 task-write 档案
+            if app_ctx.cfg.agent.get("writes_disabled", False):
+                return {"error": "写操作紧急开关已开启，禁止执行"}
+            db.update("auth_exec", "id", exec_id, exec_result="executing",
+                      reject_reason="skill 任务后台执行中")
+            db.audit("skill", "task_confirm_submitted", payload.get("skill", ""),
+                     f"request={payload.get('request_id')}", row["run_id"])
+            if payload.get("request_id"):
+                db.exec("UPDATE dev_requests SET current_step='creating' WHERE id=?",
+                        payload["request_id"])
+
+            def _run_skill(eid, pl):
+                from . import skillrunner as srun
+                import asyncio
+                try:
+                    contract = asyncio.run(srun.run_task(
+                        app_ctx.cfg, db, pl.get("skill"), pl.get("instruction") or "",
+                        pl.get("ctx") or "", str(pl.get("request_id")),
+                        run_id=pl.get("run_id")))
+                except Exception as ex:
+                    contract = {"status": "failed", "skill": pl.get("skill"), "summary": "",
+                                "artifacts": [], "next_hint": "", "error": str(ex)[:300]}
+                if contract.get("status") == "success":
+                    db.update("auth_exec", "id", eid, exec_result="executed", reject_reason="")
+                    url = next(((a or {}).get("ref") for a in contract.get("artifacts") or []
+                                if (a or {}).get("type") == "link"), "")
+                    if pl.get("request_id"):
+                        db.exec("UPDATE dev_requests SET status='created', aone_url=?, "
+                                "aone_id=?, error='', current_step='done', "
+                                "step_artifacts_json=? WHERE id=?",
+                                url, srun.aone_id_of(contract),
+                                json.dumps(contract.get("artifacts") or [], ensure_ascii=False),
+                                pl["request_id"])
+                    db.audit("skill", "dev_request_created", pl.get("skill", ""),
+                             url[:200], pl.get("run_id"))
+                    try:
+                        app_ctx.notifier.toast(f"Aone 需求已创建：{url}")
+                    except Exception:
+                        pass
+                else:
+                    db.update("auth_exec", "id", eid, exec_result="failed",
+                              reject_reason=(contract.get("error")
+                                             or contract.get("status", ""))[:200])
+                    if pl.get("request_id"):
+                        db.exec("UPDATE dev_requests SET status='failed', error=?, "
+                                "current_step='failed' WHERE id=?",
+                                (contract.get("error") or "skill 执行失败")[:300],
+                                pl["request_id"])
+                    db.audit("skill", "dev_request_failed", pl.get("skill", ""),
+                             (contract.get("error") or "")[:200], pl.get("run_id"))
+                    try:
+                        app_ctx.notifier.critical(
+                            f"skill 任务失败：{pl.get('skill')}，草稿保留可到开发需求页重试")
+                    except Exception:
+                        pass
+
+            threading.Thread(target=_run_skill, args=(exec_id, payload),
+                             daemon=True).start()
+            return {"result": f"已授权执行 skill {payload.get('skill')}，"
+                              f"结果将回写开发需求页"}
         if payload.get("step_type") == "dingtalk_reply":
             if not app_ctx.cfg.dingtalk.get("reply_enabled", True):
                 return {"error": "群回复开关已关闭"}

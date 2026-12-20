@@ -248,7 +248,7 @@ def parse_skill_warnings(stderr_text):
 
 
 async def _run_engine(cfg, name, prompt, db=None, run_id=None, model=None, timeout=900,
-                      stats=None):
+                      stats=None, extract=None):
     cmd = cfg.engine_cmd(name)
     if not cmd:
         raise RuntimeError(f"engine {name} 未配置")
@@ -265,7 +265,7 @@ async def _run_engine(cfg, name, prompt, db=None, run_id=None, model=None, timeo
         warns = parse_skill_warnings(err_text)
         if warns is not None:
             stats["skill_warnings"] = warns
-    result = _extract_json(raw)
+    result = (extract or _extract_json)(raw)
     if result is None:
         tag = f"{name}" + (f"/{model}" if model else "")
         if db:
@@ -312,6 +312,14 @@ async def _run_with_downgrade(cfg, db, prompt, run_id):
     if last_real_error is not None:
         raise last_real_error
     raise EngineUnavailable("所有引擎与模型均资源不可用：" + "; ".join(unavailable)[-400:])
+
+
+async def run_profile(cfg, db, name, prompt, run_id=None, extract=None, timeout=None):
+    """按指定引擎档案执行一次性任务（skill 任务链路）：不做引擎链/模型降级，
+    失败显式抛错（调用方收敛为可重试状态）；输出提取函数可定制（默认分析结论 JSON）。"""
+    timeout = int(timeout or cfg.engines.get("timeout_seconds", 1800))
+    return await _run_engine(cfg, name, prompt, db=db, run_id=run_id,
+                             timeout=timeout, extract=extract)
 
 
 def _skill_hints(cfg, ctx_text):

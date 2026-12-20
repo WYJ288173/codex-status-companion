@@ -42,7 +42,28 @@ engines:
     - -s
     - read-only
     - '{prompt}'
+  # 模式 B skill 任务专用档案（PRD V5 #2 / 技术方案 V2 §2.2.2）：与分析链路风险隔离
+  - name: qodercli-task
+    # 非交互 default 档：写类工具权限请求自动拒绝，等价只读沙箱
+    cmd:
+    - qodercli
+    - -p
+    - '{prompt}'
+    - --permission-mode
+    - default
+  - name: qodercli-task-write
+    # write 类 skill 用：仅在 auth_exec 授权确认后由 skillrunner 使用
+    cmd:
+    - qodercli
+    - -p
+    - '{prompt}'
+    - --permission-mode
+    - auto
   probe_on_start: true
+dev:
+  # 开发集成 Phase 1（PRD V5 #2 / Q1 决策）：一键建 Aone 需求默认参数，/dev 页单次可改
+  aone_space: 交通-退改需求履约空间
+  aone_assignee: 华扬
 notify:
   toast_seconds: 4
   reopen_minutes: 30

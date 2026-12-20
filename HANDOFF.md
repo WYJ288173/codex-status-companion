@@ -333,3 +333,51 @@
 - 批次三（开发集成 Phase 1）：skillrunner + 模式 B + dev_requests 一键建 Aone 需求
   （Q1：交通-退改需求履约空间 + 指派本人，页面单次可改）；engine qodercli-task profiles。
 - 批次四：模式 C 四步编排（Q2 确认粒度单独确认）。
+
+# 交接存档追加（2026-12-20 · PRD-V5 批次三：开发集成 Phase 1 模式 B 一键建 Aone 需求）
+
+## 背景
+- 用户决策 Q1：需求默认创建到「交通-退改需求履约空间」+ 指派本人（华扬），/dev 页单次可改。
+- 目标（PRD V5 #2 Phase 1）：报警 → 需求草稿 → 授权 → Aone 链接回写闭环；
+  确认与授权之前零外部写；失败明确报错且草稿可重试。
+
+## 已交付（v20 51 项 + 全量回归 v1-v19 全绿）
+1. 【skillrunner.py 新模块】模式 B 统一任务入口 submit_task/run_task：
+   注册表校验（防幻觉 skill 名）→ 风险策略（skill_policy.yaml）→
+   write 落 auth_exec pending_confirm + critical 提醒（授权前零引擎调用红线）；
+   read 后台直跑。输出契约 JSON（status/skill/summary/artifacts/next_hint/error），
+   extract_contract 与分析 JSON（normal/conclusion）双键区分。
+2. 【引擎档案】engines.list 新增 qodercli-task（非交互 default 档＝只读沙箱等价）与
+   qodercli-task-write（auto，仅授权后用）；分析链路 qodercli/codex 条目一字未动。
+   engine.run_profile 公共入口（不做链降级：失败显式报错可重试——codex 默认禁用，
+   降级延后，属显式简化）；_run_engine 增可选 extract 参数（存量默认行为不变）。
+3. 【新表】skill_invocations（观测：每次任务一行，running→终态）+ dev_requests
+   （draft→confirmed→created/failed，current_step 细分 awaiting_auth/creating/done）。
+4. 【/dev 页 + API】草稿列表（标题/描述可编辑、空间/指派默认值单次可改、Q1）、
+   确认并创建（提示仍需二次授权）、已创建显示 Aone 链接+编号+报告链接、
+   失败显示原因+重试入口、skill 调用观测表。
+   /api/dev_request/create（run→草稿，重复拦截）、{rid}/confirm（draft/failed→提交）。
+5. 【授权闭环】/api/auth_exec/{id}/confirm 新增 skill_task 分支：唯一解锁点，
+   授权后后台线程走 task-write 档案执行 → 契约解析 → aone_url/aone_id 回写
+   dev_requests、报警中心「✅需求已登记」闭环链接、toast 通知；失败置 failed
+   + error + critical 提醒，草稿保留可重试（重试生成新授权记录）。
+6. 【报警中心】pending 行新增「登记为需求」按钮；已有需求时显示状态徽标/闭环链接。
+7. 【agent.yaml】dev 段（aone_space/aone_assignee，Q1）。
+
+## 测试与验证
+- tests/test_v20_dev_requests.py（51 项）：档案与 Q1 配置、prompt/契约提取、
+  草稿生成（零引擎调用零授权记录红线）、重复/不存在 run 拦截、确认→pending_confirm
+  （授权前零引擎调用）、防幻觉拒绝、紧急开关拦截、read 直跑（只读档案+观测行、
+  不产生授权记录）、授权→mock 执行→created 回写（链接/编号/审计/页面渲染）、
+  失败注入→failed→重试→created、两次调用两次观测行。
+- skill fixture 独立于真实 ~/.qoder/skills（测试可复现）。
+- 全量回归 v1-v19 全绿。
+
+## 遗留与下一步
+- 真实链路首次使用：mock=0 下走 qodercli-task-write 实际执行 aone-requirement-create，
+  首次建单建议用户盯全程（引擎子进程 + coop MCP 链路）。
+- 批次四（Phase 2 模式 C）：退改套件四步编排 brainstorm→design→branch-prep→
+  plan-writing，dev_requests.current_step 状态机已预留；Q2 确认粒度（每步暂停 vs
+  brainstorm/design 串联）待用户单独确认。
+- task 档案引擎链降级（→codex）延后：codex 默认禁用（allow_fallback=false），
+  当前失败显式报错可重试即可满足 PRD 验收。
