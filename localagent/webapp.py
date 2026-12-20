@@ -1528,8 +1528,8 @@ window.addEventListener('load',watchExecuting)
                                   if tool.get("verification") else ""))
             chain_html = ("<div class='card'><h3>执行链（L1 方案 → L2 工具 → L3 授权）</h3>"
                           + rows + (chain_html or
-                                    "<p style='color:#9fb3c0'>命中方案无写类动作（纯回复型）。</p>")
-                          + "</div>")
+                                    ("<p style='color:#9fb3c0'>命中方案无写类动作（纯回复型）。</p>"
+                                     if chain["l1"] else "")) + "</div>")
 
         draft = ""
         if it["state"] in ("pending_reply", "expired"):

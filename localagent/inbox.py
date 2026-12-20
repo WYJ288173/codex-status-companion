@@ -293,6 +293,8 @@ def chain_of(db, cfg, msg_row):
     parsed = parse_sunfire_alert(text) if not audit_parsed else None
     codes = [it["code"] for it in audit_parsed["items"]] if audit_parsed else (
         [parsed["code"]] if parsed and parsed.get("code") else [])
+    if codes:
+        codes = list(dict.fromkeys(codes))  # 播报同码多条去重
     if not codes:
         # 单条 BCP 告警格式（### 【BCP】…(CODE) / ruleCode=CODE 链接）回退提取
         codes = list(dict.fromkeys(

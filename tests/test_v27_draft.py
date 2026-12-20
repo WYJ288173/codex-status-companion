@@ -129,6 +129,16 @@ async def main():
     check("详情页草稿预览（enabled false 门禁）", "方案草稿预览" in h
           and "沉淀为方案" in h and "enabled: false" in h and "退票费金额不一致订正" in h)
     check("详情页沉淀按钮 JS", "/api/inbox/solution_draft" in h and "sdraft(" in h)
+    check("未命中不渲染纯回复型文案", "命中方案无写类动作" not in h)
+
+    # miss 码去重（真实播报同码多条）
+    BCP_DUP = BCP_DRAFT + "\n\n-----\n\n" + BCP_DRAFT.split("-----\n\n", 1)[1]
+    db.insert("messages", ignore=True, msg_id="v27-d1", group_name="底座测试群",
+              sender="同事A", received_at=now(), matched_entry_id="e", matched_rule="audit:DUP",
+              run_id=None, source_text=BCP_DUP, conversation_type="group",
+              intent_type="execute", intent_json=None)
+    chd = ib.chain_of(db, cfg, dict(db.one("SELECT * FROM messages WHERE msg_id='v27-d1'")))
+    check("miss 码去重", chd["l1_miss"] == ["REFUND_FEE_MISMATCH"], str(chd["l1_miss"]))
 
     # ---------- 3. API 入库闭环 ----------
     res = await routes["/api/inbox/solution_draft"].endpoint(FakeReq({"msg_id": "v27-e1"}))
