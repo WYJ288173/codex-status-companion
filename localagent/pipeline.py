@@ -326,7 +326,7 @@ class Pipeline:
         corr_ctx = correlate.render_context(corr)
         if corr_ctx:
             ctx_text = corr_ctx + "\n\n" + ctx_text
-        sol_ctx = solmod.render_solution_context(matched_sols)
+        sol_ctx = solmod.render_solution_context(matched_sols, self.cfg.workspace)
         if sol_ctx:
             ctx_text = sol_ctx + "\n\n" + ctx_text
         try:
@@ -485,7 +485,7 @@ class Pipeline:
                 audit_parsed = None
         codes = [it["code"] for it in audit_parsed["items"]] if audit_parsed else []
         matched_sols = solmod.find_solutions_for_codes(self.cfg.solutions, codes)
-        sol_ctx = solmod.render_solution_context(matched_sols)
+        sol_ctx = solmod.render_solution_context(matched_sols, self.cfg.workspace)
         if sol_ctx:
             text = sol_ctx + "\n\n" + text
         run_id = new_id("run")

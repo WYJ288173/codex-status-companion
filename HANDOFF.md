@@ -646,3 +646,51 @@
   「沉淀为方案」按钮 + sadd 入库（enabled: false）+ tool_id 存在性校验。
 - 待真实验证：/tools 页真实数据浏览；skill 类工具真实入库（如
   aone-requirement-create）后 exec_channel skill-task-aone 的授权语义走查。
+
+# 交接存档追加（2026-12-20 · 统一消息中枢 Phase 2 批次五：D4 执行链三级显式化）
+
+## 背景
+- 设计 §4.1/§5.1 落地：执行类消息的处置决策链显式化为三级（L1 方案匹配
+  沉淀层 → L2 工具解析（本设计新增）→ L3 授权检查（门禁层红线不变）），
+  在 /inbox 消息详情页以执行链卡片呈现；引擎注入命中方案相关工具的 KB 摘要
+  （suggestions 参数构造有据可依）。Phase 2 读视图：动作仍留在旧页。
+
+## 已交付（v26 39 项 + 全量回归 v1-v26 全绿）
+1. 【solutions.py】render_solution_context 增 workspace 参数 + _render_tool_brief
+   工具 KB 摘要注入（仅命中方案相关工具：名称/invoker、参数说明/来源/取值
+   约束/校验正则、前置条件、复核方法——§9 上下文膨胀对策只注入摘要行；
+   无 workspace 走旧调用零变化；tool_id 未沉淀提示）；pipeline 两个调用点
+   传 self.cfg.workspace。
+2. 【inbox.py】D4 执行链读时推导：ENTITY_PARAM_ALIASES 实体→参数别名
+   （modifyId←modify_ids/order_ids 等）；load_report_json 读报告 JSON 侧车
+   （引擎建议/结论/证据）；param_preview 参数预览（取值优先级：方案固定值
+   > 引擎建议（按 feature 匹配）> 消息实体 > 未取到（计划截断标注）；KB
+   校验：validation 正则 + values 白名单，预检定位、授权条目正则为终检）；
+   l3_status 授权状态汇总（ready/blocked/missing，check_write 读时复用）；
+   chain_of 三级组装（告警码重解析 BCP 播报 → solutions 命中 → write 动作
+   逐个 L2/L3）。
+3. 【webapp.py】/inbox/detail 消息详情页（设计 §5.1）：返回入口+统一状态徽标、
+   需人工介入横幅置顶标红含失败原因、原文与实体+意图标签、分析结论+证据+
+   报告链接、执行链卡片（L1 命中方案+写门禁/未命中 miss 码；L2 工具名+应用·
+   平台·环境+风险+参数预览表（参数/值/来源/KB 校验四列）+复核方法+
+   legacy 直连标注+工具未沉淀截断；L3 授权状态+去授权清单解锁入口）、
+   回复草稿区（pending_reply 草稿 markdown 预览+去工作台）/执行确认区；
+   /inbox 列表卡片增「详情」钻入链接。
+
+## 测试与验证
+- tests/test_v26_chain.py（39 项）：工具摘要注入（命中/无 workspace 零变化/
+  未沉淀提示）、param_preview 全矩阵（固定值优先/引擎建议次优/实体兜底/
+  未取到截断/KB 校验未通过/白名单外）、l3_status 三态、chain_of（BCP 播报
+  重解析命中/未知告警码 miss）、E2E pipeline 审计链路（引擎上下文含工具
+  知识库摘要 spy 捕获、参数预览 modifyId=引擎建议、报告侧车建议被读取）、
+  /inbox/detail 渲染（L1/L2/L3 卡片、参数预览表、复核方法、咨询类无执行链、
+  需人工介入横幅含原因、无 run/不存在容错、列表钻入链接）。
+- 全量回归 v1-v26（27 个测试文件）全部 exit 0。
+
+## 遗留与下一步
+- 批次六（V27 P5 方案草稿沉淀闭环）：引擎 prompt candidate_solution 节点
+  （未命中方案时按 solutions schema 产出草稿骨架）→ 详情页「沉淀为方案」
+  按钮 → 预览 YAML（enabled: false 写门禁关）→ 复用 /api/solutions/add
+  入库 + 审计 + tool_id 存在性校验。
+- 待真实验证：真实引擎 run 的执行链卡片渲染（真实 suggestions params 质量
+  与来源分布）；BCP 审计播报真实消息的 L1 重解析命中率。

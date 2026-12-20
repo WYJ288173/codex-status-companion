@@ -192,6 +192,135 @@ def entities_of(intent):
     return out
 
 
+# D4 L2 参数预览（设计 §4.1）：消息实体键 → 方案/工具参数键别名
+ENTITY_PARAM_ALIASES = {
+    "modifyid": ("modify_ids", "order_ids"), "orderid": ("order_ids",),
+    "traceid": ("trace_ids",), "alertcode": ("alert_codes",),
+    "amount": ("amounts",),
+}
+
+
+def load_report_json(cfg, run):
+    """读 run 报告 JSON 侧车（结论/建议/证据），无文件或损坏返回 None。"""
+    import os
+    if run is None or not run.get("report_path"):
+        return None
+    p = os.path.join(cfg.workspace, run["report_path"][:-3] + ".json")
+    try:
+        with open(p, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def _entity_for_param(key, intent):
+    ent = (intent or {}).get("entities") or {}
+    for ek in ENTITY_PARAM_ALIASES.get(key.lower(), ()):
+        vals = ent.get(ek) or []
+        if vals:
+            return str(vals[0]), f"消息实体（{ek}）"
+    return None, None
+
+
+def param_preview(action, tool, intent, suggestions):
+    """L2 参数预览（设计 §4.1）：每个参数 {key, desc, value, source, valid, note}。
+    取值优先级：方案固定值 > 引擎建议（按 feature 匹配）> 消息实体 > 未取到；
+    校验：KB validation 正则 + values 白名单（KB 校验为预检，授权条目正则为终检）。"""
+    import re as _re
+    sug = next((x for x in (suggestions or [])
+                if isinstance(x, dict) and x.get("feature") == (action or {}).get("feature")), {})
+    sug_params = sug.get("params") or {}
+    fixed = (action or {}).get("fixed_params") or {}
+    out = []
+    for p in (tool or {}).get("params") or []:
+        key = str(p.get("key", ""))
+        value, source = None, None
+        if key in fixed:
+            value, source = str(fixed[key]), "方案固定值"
+        elif key in sug_params and sug_params[key] not in (None, ""):
+            value, source = str(sug_params[key]), "引擎建议"
+        else:
+            value, source = _entity_for_param(key, intent)
+        valid, note = True, ""
+        if value is None:
+            value, valid, note = "", False, "未取到（执行计划将在此截断）"
+        else:
+            vals = p.get("values") or {}
+            if vals and str(value) not in {str(k) for k in vals}:
+                valid, note = False, f"不在取值白名单（{ ' / '.join(str(k) for k in vals) }）"
+            pat = p.get("validation")
+            if pat and valid and not _re.match(str(pat) + "$", str(value)):
+                valid, note = False, f"未通过校验 {pat}"
+        out.append({"key": key, "desc": p.get("desc", ""), "value": value,
+                    "source": source or "", "valid": valid, "note": note})
+    return out
+
+
+def l3_status(db, cfg, action, tool, params, source):
+    """L3 授权检查（设计 §4.1）：exec_channel → auth_list 条目状态汇总。
+    返回 (level, reason)：ready=可执行（终检在二次确认）/ blocked=阻塞原因 /
+    missing=条目不存在。条目正则为终检，此处读时推导展示。"""
+    from . import authlist
+    entry_id = (tool or {}).get("exec_channel") or (action or {}).get("write_entry_id")
+    if not entry_id:
+        return "missing", "未配置授权通道"
+    entry = next((e for e in cfg.auth_entries if e.get("id") == entry_id), None)
+    if entry is None:
+        return "missing", f"授权条目 {entry_id} 不存在"
+    if not entry.get("enabled"):
+        return "blocked", f"授权条目已停用（{entry_id}）"
+    ctx = {"alert": {"type": "AUDIT", "source": source or "alert"},
+           "params": {k: v for k, v in (params or {}).items() if v != ""},
+           "analysis": {"source": source or "alert"}}
+    ok, reason = authlist.check_write(db, entry, ctx)
+    if not ok:
+        return "blocked", f"{entry_id}：{reason}"
+    return "ready", f"{entry_id} 已就绪（执行仍需二次确认）"
+
+
+def chain_of(db, cfg, msg_row):
+    """执行链三级读时推导（设计 §4.1/§5.1 消息详情）：L1 方案匹配（告警码
+    重解析）→ L2 工具解析（tool_id → KB + 参数预览）→ L3 授权状态。
+    返回 {"l1": [...], "l2": [...]}；l2 每步含 param 预览与 l3 状态；
+    L1 未命中返回空 l2 + miss 标记（方案草稿建议在批次六落地）。"""
+    from . import solutions as solmod
+    from . import toolkb
+    from .intent import intent_of
+    from .matcher import parse_audit_broadcast, parse_sunfire_alert
+    text = msg_row["source_text"] or ""
+    audit_parsed = parse_audit_broadcast(text)
+    parsed = parse_sunfire_alert(text) if not audit_parsed else None
+    codes = [it["code"] for it in audit_parsed["items"]] if audit_parsed else (
+        [parsed["code"]] if parsed and parsed.get("code") else [])
+    matched = solmod.find_solutions_for_codes(cfg.solutions, codes)
+    l1 = [{"code": s.get("code"), "name": s.get("name", ""),
+           "enabled": bool(s.get("enabled")), "codes": codes} for s in matched]
+    run = None
+    if msg_row.get("run_id"):
+        row = db.one("SELECT * FROM runs WHERE run_id=?", msg_row["run_id"])
+        run = dict(row) if row else None
+    report = load_report_json(cfg, run)
+    tools = toolkb.load_tools(cfg.workspace)
+    intent = intent_of(msg_row)
+    l2 = []
+    for s in matched:
+        for a in solmod.normalize_actions(s):
+            if a.get("type") not in solmod.WRITE_ACTION_TYPES:
+                continue
+            tool = toolkb.resolve(a, tools)
+            pv = param_preview(a, tool, intent, (report or {}).get("suggestions"))
+            values = {p["key"]: p["value"] for p in pv if p["value"] != ""}
+            source = "audit_broadcast" if audit_parsed else "alert"
+            level, reason = l3_status(db, cfg, a, tool, values, source)
+            l2.append({"solution": s.get("code"), "action": a.get("name") or a.get("type"),
+                       "type": a.get("type"), "entry_id": a.get("write_entry_id"),
+                       "tool": tool, "tool_missing": bool(a.get("tool_id")) and tool is None,
+                       "legacy": not a.get("tool_id"), "params": pv,
+                       "l3_level": level, "l3_reason": reason})
+    return {"l1": l1, "l1_miss": not matched and (codes or []), "l2": l2,
+            "intent": intent, "run": run, "report": report}
+
+
 def action_href(item):
     """Phase 1 读视图：按统一状态给出旧页处理入口（动作迁移是 Phase 3）。"""
     st, src = item["state"], item["source"]

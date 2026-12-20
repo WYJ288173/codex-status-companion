@@ -1276,6 +1276,8 @@ window.addEventListener('load',watchExecuting)
         推导器只做投影不迁移数据，旧页零改动。"""
         from . import inbox as ib
         from . import render as rdr
+        import urllib.parse as _u
+        _u_quote = _u.quote
         if source not in ("private", "at_me", "alert"):
             source = ""
         if itype not in ("consult", "execute"):
@@ -1352,6 +1354,8 @@ window.addEventListener('load',watchExecuting)
             act_link = (f"<a style='color:#7ee7b0;font-size:12px' "
                         f"href='{rdr.esc(href)}'>{rdr.esc(href_txt)}</a>"
                         if href and href_txt else "")
+            detail_link = (f"<a style='color:#38bdf8;font-size:12px' "
+                           f"href='/inbox/detail?msg_id={_u_quote(m['msg_id'])}'>详情</a>")
             text = (m["source_text"] or "").strip()
             preview = rdr.esc(text[:100] + ("…" if len(text) > 100 else ""))
             ents = ib.entities_of(it["intent"])
@@ -1372,7 +1376,7 @@ window.addEventListener('load',watchExecuting)
                 f"{it['state_label']}</span>{intent_html}{sev}"
                 f"<span style='color:#9fb3c0;font-size:11px'>"
                 f"{rdr.esc((m['received_at'] or '')[5:16].replace('T', ' '))}</span>"
-                f"{rule_note}<span style='flex:1'></span>{rep_link} {act_link}</div>"
+                f"{rule_note}<span style='flex:1'></span>{rep_link} {act_link} {detail_link}</div>"
                 f"<div style='margin-top:6px;font-size:13px;color:#9fb3c0'>{preview}</div>"
                 + (f"<div style='margin-top:2px;font-size:11px' class='err'>"
                    f"原因：{rdr.esc(it['why'])}</div>" if it["why"] else "")
@@ -1387,6 +1391,146 @@ window.addEventListener('load',watchExecuting)
                                     "kw": kw, "days": days}, total, per, page_n)
                 + (cards or "<p style='color:#9fb3c0'>当前筛选条件下没有消息。</p>"))
         return page(body)
+
+    @app.get("/inbox/detail", response_class=HTMLResponse)
+    def inbox_detail(msg_id: str):
+        """消息详情（设计 §5.1）：原文+实体、分析结论+证据+报告链接、执行链
+        三级卡片（L1 方案 / L2 工具+参数预览 / L3 授权状态，读时推导）、回复草稿。
+        Phase 2 读视图：动作仍留在旧页（/replies /authlist），批次六补方案草稿。"""
+        import urllib.parse as _u
+        from . import inbox as ib
+        from . import render as rdr
+        m = db.one("SELECT * FROM messages WHERE msg_id=?", msg_id)
+        if m is None:
+            return page("<p class='err'>消息不存在。</p>")
+        m = dict(m)
+        run = None
+        if m["run_id"]:
+            row = db.one("SELECT * FROM runs WHERE run_id=?", m["run_id"])
+            run = dict(row) if row else None
+        it = {"state": "", "msg": m}
+        if m["run_id"]:
+            wr_rows = [dict(x) for x in db.q(
+                "SELECT * FROM auth_exec WHERE run_id=? AND action_type!='message_write' ORDER BY id", m["run_id"])]
+            state = ib.derive_state(m, run,
+                                    [dict(a) for a in db.q(
+                                        "SELECT * FROM alerts WHERE run_id=?", m["run_id"])],
+                                    [dict(x) for x in db.q(
+                                        "SELECT * FROM auth_exec WHERE run_id=? AND action_type='message_write' ORDER BY id", m["run_id"])],
+                                    wr_rows)
+            it["state"] = state
+            it["why"] = ((wr_rows[-1] or {}).get("reject_reason")
+                         if state == "needs_human" and wr_rows else "")
+        else:
+            it["why"] = ""
+        chain = ib.chain_of(db, app_ctx.cfg, m)
+        meta = ib.STATE_META.get(it["state"], ("未知", "", ""))
+        intent = chain.get("intent") or {}
+        itype = m["intent_type"] or (intent or {}).get("type") or ""
+
+        head = (f"<p style='font-size:12px'><a style='color:#7ee7b0' href='/inbox'>← 返回消息中枢</a></p>"
+                f"<h2>消息详情</h2>"
+                f"<p><span class='{meta[1]}' style='font-weight:bold'>{meta[0]}</span>　"
+                f"<span style='color:#9fb3c0'>{rdr.esc(m['group_name'])} · "
+                f"{rdr.esc((m['received_at'] or '')[5:16].replace('T', ' '))}</span></p>")
+        if it["state"] == "needs_human":
+            head = ("<div class='card' style='border:1px solid #f87171'>"
+                    "<p class='err' style='font-weight:bold'>需人工介入"
+                    + (f"　原因：{rdr.esc((it.get('why') or '')[:120])}" if it.get("why") else "")
+                    + "</p></div>" + head)
+
+        orig = (f"<div class='card'><h3>原文与实体</h3>"
+                f"<pre>{rdr.esc((m['source_text'] or '')[:1200])}</pre>"
+                + ("<p style='font-size:12px'>" + "　".join(
+                    f"<span class='ok'>{lb}:{rdr.esc(v)}</span>"
+                    for lb, v in ib.entities_of(intent)) + "</p>"
+                   if ib.entities_of(intent) else "")
+                + (f"<p style='font-size:12px;color:#9fb3c0'>意图：[{itype or '未分类'}]"
+                   + (f" {rdr.esc(str(intent.get('ask') or '')[:60])}" if intent.get("ask") else "")
+                   + f"　规则：{rdr.esc(m['matched_rule'] or '')}</p>"
+                   if itype or m["matched_rule"] else "")
+                + "</div>")
+
+        rep = chain.get("report") or {}
+        concl = (f"<div class='card'><h3>分析结论与证据</h3>"
+                 + (f"<p>{rdr.esc(str(rep.get('conclusion') or rep.get('summary') or '')[:600])}</p>"
+                    if (rep.get("conclusion") or rep.get("summary")) else
+                    (f"<p style='color:#9fb3c0'>{rdr.esc(run['error_msg'] or '暂无分析结论（run 未产出报告）')}</p>"
+                     if run else "<p style='color:#9fb3c0'>暂无分析结论。</p>"))
+                 + "".join(f"<p style='font-size:12px'>· 【{rdr.esc(str(e.get('action') or ''))}】"
+                           f"{rdr.esc(str(e.get('finding') or '')[:200])}</p>"
+                           for e in (rep.get("evidence") or [])[:8])
+                 + (f"<p><a style='color:#7ee7b0' href='/reports/view?p="
+                    f"{rdr.esc((run or {}).get('report_path') or '')}'>完整分析报告</a>"
+                    "</p>" if (run or {}).get("report_path") else "")
+                 + "</div>")
+
+        chain_html = ""
+        if itype == "execute" or chain["l1"] or chain["l2"]:
+            rows = ""
+            for s in chain["l1"]:
+                rows += (f"<p>✅ <b>方案命中</b>：<code style='color:#7ee7b0'>{rdr.esc(s['code'])}</code>"
+                         f" {rdr.esc(s['name'])}　"
+                         f"<span class='{'ok' if s['enabled'] else 'warn'}'>写门禁{'开' if s['enabled'] else '关'}</span></p>")
+            if chain["l1_miss"]:
+                rows += ("<p>⚠ <b>未命中方案</b>（告警码 "
+                         + "、".join(rdr.esc(c) for c in chain["l1_miss"])
+                         + "）——方案草稿建议沉淀入口在批次六提供（P5 闭环）</p>")
+            elif not chain["l1"]:
+                rows += "<p style='color:#9fb3c0'>消息无可匹配的告警码。</p>"
+            for st in chain["l2"]:
+                tool = st.get("tool") or {}
+                tname = (tool.get("name") if tool else
+                         (st["action"] or "") + "（工具未沉淀，计划截断）")
+                tmeta = (f"{tool.get('app')}·{tool.get('platform')}·{tool.get('env')}"
+                         if tool else (st.get("entry_id") or ""))
+                l3_cls = {"ready": "ok", "blocked": "err", "missing": "err"}[st["l3_level"]]
+                l3_txt = {"ready": "✅ 已就绪", "blocked": "● 阻塞", "missing": "● 未配置"}[st["l3_level"]]
+                prow = ""
+                for p in st["params"]:
+                    v_cls = "ok" if p["valid"] else "err"
+                    prow += (f"<tr><td><code style='color:#7ee7b0'>{rdr.esc(p['key'])}</code>"
+                             f"<br><span style='color:#9fb3c0;font-size:11px'>{rdr.esc(p['desc'])}</span></td>"
+                             f"<td class='{v_cls}'>{rdr.esc(p['value'] or '—')}</td>"
+                             f"<td style='font-size:11px'>{rdr.esc(p['source'] or '未取到')}</td>"
+                             f"<td class='{v_cls}' style='font-size:11px'>"
+                             f"{'通过' if p['valid'] else rdr.esc(p['note'])}</td></tr>")
+                chain_html += (f"<p style='margin-top:10px'>L2 <b>{rdr.esc(tname)}</b>"
+                               f"　<span style='color:#9fb3c0;font-size:11px'>{rdr.esc(tmeta)}"
+                               + (f"　风险 <span class='err'>{rdr.esc(tool.get('risk') or '')}</span>"
+                                  if tool.get("risk") else "")
+                               + (f"　<span class='warn'>未入工具库（write_entry_id 直连，现状模式）</span>"
+                                  if st.get("legacy") else "")
+                               + "</span></p>"
+                               + (f"<table><tr><th>参数</th><th>值</th><th>来源</th><th>KB 校验</th></tr>"
+                                  f"{prow}</table>" if prow else "")
+                               + f"<p style='font-size:12px'>L3 授权：<span class='{l3_cls}'>{l3_txt}</span>"
+                               f"　{rdr.esc(st['l3_reason'])}　"
+                               f"<a style='color:#7ee7b0;font-size:12px' href='/authlist'>去授权清单</a></p>"
+                               + (f"<p style='font-size:11px;color:#9fb3c0'>复核方法：{rdr.esc(tool.get('verification') or '')}</p>"
+                                  if tool.get("verification") else ""))
+            chain_html = ("<div class='card'><h3>执行链（L1 方案 → L2 工具 → L3 授权）</h3>"
+                          + rows + (chain_html or
+                                    "<p style='color:#9fb3c0'>命中方案无写类动作（纯回复型）。</p>")
+                          + "</div>")
+
+        draft = ""
+        if it["state"] in ("pending_reply", "expired"):
+            mw = db.one("SELECT * FROM auth_exec WHERE run_id=? AND exec_result='pending_reply' ORDER BY id DESC", m["run_id"])
+            md = ""
+            if mw:
+                try:
+                    md = (json.loads(mw["payload"] or "{}").get("markdown") or "")[:600]
+                except Exception:
+                    md = ""
+            draft = ("<div class='card'><h3>回复草稿（待确认）</h3>"
+                     + (f"<pre>{rdr.esc(md)}</pre>" if md else "<p style='color:#9fb3c0'>见待回复工作台。</p>")
+                     + "<p><a style='color:#7ee7b0' href='/replies'>去待回复工作台</a></p></div>")
+        elif it["state"] in ("pending_confirm", "executing", "needs_human"):
+            draft = ("<div class='card'><h3>执行确认</h3><p><a style='color:#7ee7b0' href='/authlist'>"
+                     "去授权清单处理</a></p></div>")
+
+        return page(head + orig + concl + chain_html + draft)
 
     @app.get("/replies", response_class=HTMLResponse)
     def replies_workbench(page_n: int = 1, per: int = 20):

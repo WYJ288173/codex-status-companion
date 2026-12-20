@@ -155,10 +155,41 @@ def _render_action(a, gate_on):
     return f"- 动作[{label}] {a.get('instruction') or ''}"
 
 
-def render_solution_context(matched):
-    """注入引擎上下文的方案指令文本。"""
+def _render_tool_brief(a, tools):
+    """L2 工具 KB 摘要（设计 §4.2 引擎注入）：仅注入命中方案相关工具的
+    参数表 + 约束行，完整条目留在 /tools 详情页（§9 上下文膨胀对策）。"""
+    tid = a.get("tool_id")
+    if not tid or tools is None:
+        return ""
+    t = next((x for x in (tools or []) if x.get("id") == tid), None)
+    if t is None:
+        return (f"- 工具[{tid}] 未在工具知识库沉淀（参数构造依据 write_entry_id 白名单）")
+    lines = [f"- 工具[{t.get('name')}]（{t.get('app')}·{t.get('platform')}·{t.get('env')}，"
+             f"invoker={t.get('invoker') or t.get('skill')}）"]
+    for p in t.get("params") or []:
+        seg = f"  - 参数 {p.get('key')}：{p.get('desc', '')}；来源：{p.get('source', '')}"
+        vals = p.get("values") or {}
+        if vals:
+            seg += "；取值约束：" + "；".join(f"{k}={v}" for k, v in vals.items())
+        if p.get("validation"):
+            seg += f"；校验 {p.get('validation')}"
+        lines.append(seg)
+    if t.get("preconditions"):
+        lines.append("  前置条件：" + "；".join(str(x) for x in t["preconditions"]))
+    if t.get("verification"):
+        lines.append(f"  复核方法：{t['verification']}")
+    return "\n".join(lines)
+
+
+def render_solution_context(matched, workspace=None):
+    """注入引擎上下文的方案指令文本。workspace 给定时追加命中方案相关工具的
+    KB 摘要（D4 L2，设计 §4.2 引擎注入——引擎产出 suggestions 参数有据可依）。"""
     if not matched:
         return ""
+    tools = None
+    if workspace:
+        from . import toolkb
+        tools = toolkb.load_tools(workspace)
     lines = ["【沉淀解决方案（按告警码命中，请严格按方案取证分析）】",
              "执行约束：执行动作与顺序由方案配置固定，Agent 不得增删、跳过或调整动作，只提供参数。"]
     for s in matched:
@@ -175,5 +206,9 @@ def render_solution_context(matched):
         if actions:
             lines.append("执行动作：")
             lines.extend(_render_action(a, bool(s.get("enabled"))) for a in actions)
+        briefs = [b for b in (_render_tool_brief(a, tools) for a in actions) if b]
+        if briefs:
+            lines.append("【工具知识库（命中方案相关工具，suggestions 参数构造依据）】")
+            lines.extend(briefs)
         lines.append("")
     return "\n".join(lines)
