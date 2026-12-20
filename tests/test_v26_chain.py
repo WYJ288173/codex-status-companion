@@ -235,6 +235,24 @@ async def main():
     h = routes["/inbox"].endpoint().body.decode()
     check("列表卡片含详情链接", "/inbox/detail?msg_id=" in h)
 
+    # 单条 BCP 告警格式（真实生产格式）回退提取规则码 + 详情页未命中卡片
+    BCP_ONE = ("###  【BCP】【交通】国内国际改签-BC单基础信息一致性审计"
+               "(CHANGE_BC_ORDER_BASIC_INFO_CONSISTENCE_CHECK)\n\n"
+               "2026-12-20 12:06:08 [BCP业务监控]业务规则:国内国际改签-BC单基础信息一致性审计"
+               "(CHANGE_BC_ORDER_BASIC_INFO_CONSISTENCE_CHECK),环境:线上环境, 截止目前全量还有 "
+               "**8157** 条错误数据未处理;[查看错误数据详情]"
+               "(http://bcp.alibaba-inc.com/rules/errorlist?processStatus=0&"
+               "ruleCode=CHANGE_BC_ORDER_BASIC_INFO_CONSISTENCE_CHECK)\n\n"
+               "**来源系统:** BCP")
+    seed_msg("v26-a3", "底座测试群", BCP_ONE, "kw:告警")
+    m3x = db.one("SELECT * FROM messages WHERE msg_id='v26-a3'")
+    ch3x = ib.chain_of(db, cfg, dict(m3x))
+    check("单条 BCP 格式回退提取规则码", ch3x["l1_miss"] == ["CHANGE_BC_ORDER_BASIC_INFO_CONSISTENCE_CHECK"],
+          str(ch3x["l1_miss"]))
+    h3x = routes["/inbox/detail"].endpoint(msg_id="v26-a3").body.decode()
+    check("单条 BCP 未命中呈现执行链卡片", "执行链（L1" in h3x and "未命中方案" in h3x
+          and "CHANGE_BC_ORDER_BASIC_INFO_CONSISTENCE_CHECK" in h3x)
+
     # 需人工介入横幅：写执行 failed 的消息详情置顶标红
     db.insert("runs", run_id="run-v26-5", task_id="t", trigger_type="dingtalk_alert",
               source="底座测试群", status="success", engine="mock-qoder", engine_version="1.0",

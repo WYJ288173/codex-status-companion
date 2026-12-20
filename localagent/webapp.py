@@ -1466,7 +1466,7 @@ window.addEventListener('load',watchExecuting)
                  + "</div>")
 
         chain_html = ""
-        if itype == "execute" or chain["l1"] or chain["l2"]:
+        if itype == "execute" or chain["l1"] or chain["l2"] or chain["l1_miss"]:
             rows = ""
             for s in chain["l1"]:
                 rows += (f"<p>✅ <b>方案命中</b>：<code style='color:#7ee7b0'>{rdr.esc(s['code'])}</code>"

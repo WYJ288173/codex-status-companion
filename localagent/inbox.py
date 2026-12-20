@@ -287,11 +287,17 @@ def chain_of(db, cfg, msg_row):
     from . import toolkb
     from .intent import intent_of
     from .matcher import parse_audit_broadcast, parse_sunfire_alert
+    import re as _re
     text = msg_row["source_text"] or ""
     audit_parsed = parse_audit_broadcast(text)
     parsed = parse_sunfire_alert(text) if not audit_parsed else None
     codes = [it["code"] for it in audit_parsed["items"]] if audit_parsed else (
         [parsed["code"]] if parsed and parsed.get("code") else [])
+    if not codes:
+        # 单条 BCP 告警格式（### 【BCP】…(CODE) / ruleCode=CODE 链接）回退提取
+        codes = list(dict.fromkeys(
+            _re.findall(r"ruleCode=([A-Z][A-Z0-9_]+)", text)
+            or _re.findall(r"^###\s*【BCP】[^\n]*\(([A-Z][A-Z0-9_]+)\)", text, _re.M)))
     matched = solmod.find_solutions_for_codes(cfg.solutions, codes)
     l1 = [{"code": s.get("code"), "name": s.get("name", ""),
            "enabled": bool(s.get("enabled")), "codes": codes} for s in matched]
