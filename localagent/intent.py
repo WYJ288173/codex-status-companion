@@ -75,13 +75,16 @@ def finalize_intent(ai_intent, pre_label=None, pre_reason=""):
 
 
 def intent_of(row):
-    """读取 messages 行的 intent_json（兼容 NULL/损坏），返回 dict 或 None。"""
+    """读取 messages 行的 intent_json（兼容 NULL/损坏/dict），返回 dict 或 None。"""
     if row is None:
         return None
-    try:
-        raw = row["intent_json"]
-    except (KeyError, IndexError, TypeError):
-        return None
+    if isinstance(row, dict):
+        raw = row.get("intent_json")
+    else:
+        try:
+            raw = row["intent_json"]
+        except (KeyError, IndexError, TypeError):
+            return None
     if not raw:
         return None
     try:

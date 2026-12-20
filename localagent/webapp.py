@@ -30,7 +30,7 @@ pre{white-space:pre-wrap;font-size:12px;color:#9fb3c0}
 input,select{background:#0f1417;color:#e6edf3;border:1px solid #22303a;border-radius:6px;padding:4px 8px;font-size:12px}
 </style></head><body><header>
 <b style="color:#00c16a">●</b> <b>LocalAgent 管理页面</b>
-<a href="/">状态</a><a href="/history">历史记录</a><a href="/alerts">报警中心 {badge}</a>
+<a href="/">状态</a><a href="/inbox">消息中枢</a><a href="/history">历史记录</a><a href="/alerts">报警中心 {badge}</a>
 <a href="/replies">待回复工作台</a><a href="/private">私聊收件箱</a><a href="/dev">开发需求</a><a href="/skills">Skill 名单</a>
 <a href="/reports">报告</a><a href="/authlist">授权清单</a><a href="/solutions">方案库</a><a href="/groups">钉群配置</a><a href="/audit">审计日志</a><a href="/storage">存储管理</a>
 </header><main>{body}</main><script>
@@ -1267,6 +1267,126 @@ window.addEventListener('load',watchExecuting)
         _reload()
         db.audit("auth", "entry_added", e["id"], "", None)
         return {"ok": True}
+
+    @app.get("/inbox", response_class=HTMLResponse)
+    def inbox_hub(source: str = "", itype: str = "", state: str = "", kw: str = "",
+                  days: int = 3, page_n: int = 1, per: int = 20):
+        """统一收件箱（D6 Phase 1 读视图，设计 §5.1）：三旧页聚合 + 统一状态徽标
+        （读时推导）+ 意图标签 + 筛选钻入。动作仍留在旧页（Phase 3 才迁移）；
+        推导器只做投影不迁移数据，旧页零改动。"""
+        from . import inbox as ib
+        from . import render as rdr
+        if source not in ("private", "at_me", "alert"):
+            source = ""
+        if itype not in ("consult", "execute"):
+            itype = ""
+        if state not in ("pending", "reply", "auth", "done", "ignored"):
+            state = ""
+        items, total = ib.collect(db, app_ctx.cfg, source=source, itype=itype,
+                                  state=state, kw=kw, days=days)
+        counts = ib.state_counts(items)
+        per = per if per in (20, 50, 100) else 20
+        pages = max(1, (total + per - 1) // per)
+        page_n = max(1, min(page_n, pages))
+        page_items = items[(page_n - 1) * per: page_n * per]
+
+        def opt(val, cur, label):
+            sel = " selected" if val == cur else ""
+            return f"<option value='{val}'{sel}>{label}</option>"
+
+        flt = ("<form method='get' action='/inbox' style='display:flex;gap:8px;"
+               "flex-wrap:wrap;align-items:center;font-size:12px'>"
+               "<select name='source'>" + opt("", source, "来源·全部")
+               + opt("private", source, "私聊") + opt("at_me", source, "群@我")
+               + opt("alert", source, "报警群") + "</select>"
+               "<select name='itype'>" + opt("", itype, "类型·全部")
+               + opt("consult", itype, "咨询") + opt("execute", itype, "执行") + "</select>"
+               "<select name='state'>" + opt("", state, "状态·全部")
+               + opt("pending", state, f"待处理（{counts['pending']}）")
+               + opt("reply", state, f"待确认回复（{counts['reply']}）")
+               + opt("auth", state, f"待授权执行（{counts['auth']}）")
+               + opt("done", state, f"已闭环（{counts['done']}）")
+               + opt("ignored", state, f"已忽略（{counts['ignored']}）") + "</select>"
+               "<select name='days'>" + "".join(opt(d, days, f"近{d}天")
+                                                 for d in (1, 3, 7, 30)) + "</select>"
+               "<input name='kw' style='width:120px' placeholder='关键词' value='"
+               + rdr.esc(kw) + "'>"
+               "<button class='gray' style='font-size:11px;padding:2px 8px'>筛选</button>"
+               "</form>")
+        nh = counts["needs_human"]
+        stat = ("<p style='font-size:12px'>" +
+                (f"<span class='err' style='font-weight:bold'>需人工介入 {nh}"
+                 f"（置顶）</span> · " if nh else "") +
+                f"<span class='warn'>待处理 {counts['pending']}</span> · "
+                f"待回复 {counts['reply']} · 待授权 {counts['auth']} · "
+                f"已闭环 {counts['done']} · 已忽略 {counts['ignored']} · "
+                f"共 {total} 条（读时推导，动作在旧页处理）</p>")
+        cards = ""
+        for it in page_items:
+            m = it["msg"]
+            name = (m["group_name"][len("私聊:"):] if m["group_name"].startswith("私聊:")
+                    else m["group_name"])
+            src_txt = {"private": f"私聊·{rdr.esc(name)}",
+                       "at_me": f"{rdr.esc(m['group_name'])}@我",
+                       "alert": f"报警·{rdr.esc(m['group_name'])}"}[it["source"]]
+            src_badge = (f"<span style='background:#7c3aed;border-radius:4px;"
+                         f"padding:1px 8px'>私聊</span>" if it["source"] == "private" else
+                         (f"<span style='background:#22303a;border-radius:4px;"
+                          f"padding:1px 8px'>@我</span>" if it["source"] == "at_me" else
+                          "<span style='background:#b45309;border-radius:4px;"
+                          "padding:1px 8px'>报警</span>"))
+            itag = ({"consult": "咨询", "execute": "执行"}.get(it["intent_type"])
+                    or "未分类")
+            itag_cls = "ok" if it["intent_type"] == "consult" else (
+                "warn" if it["intent_type"] == "execute" else "")
+            ask = (it["intent"] or {}).get("ask") or ""
+            intent_html = (f"<span class='{itag_cls}' style='font-size:11px'>[{itag}]</span>"
+                           + (f"<span style='color:#9fb3c0;font-size:11px'>"
+                              f"{rdr.esc(ask[:30])}</span>" if ask else ""))
+            sev = (f"<span class='err' style='font-weight:bold'>{rdr.esc(it['severity'])}"
+                   f"</span>" if it["severity"] and it["severity"] != "OK" else "")
+            rp = (m.get("report_path") if isinstance(m, dict) else None)
+            rep_link = (f"<a style='color:#7ee7b0;font-size:12px' "
+                        f"href='/reports/view?p={rdr.esc(rp)}'>报告</a>" if rp else "")
+            href, href_txt = ib.action_href(it)
+            act_link = (f"<a style='color:#7ee7b0;font-size:12px' "
+                        f"href='{rdr.esc(href)}'>{rdr.esc(href_txt)}</a>"
+                        if href and href_txt else "")
+            text = (m["source_text"] or "").strip()
+            preview = rdr.esc(text[:100] + ("…" if len(text) > 100 else ""))
+            ents = ib.entities_of(it["intent"])
+            ent_html = ("　".join(f"<span style='color:#9fb3c0'>{lb}:{rdr.esc(v)}</span>"
+                                  for lb, v in ents[:6]))
+            border = ("border:1px solid #f87171;border-left:4px solid #f87171"
+                      if it["state"] == "needs_human" else
+                      "border:1px solid #22303a;border-left:4px solid #22303a")
+            rule_note = (f"<span style='color:#9fb3c0;font-size:11px'>"
+                         f"（{rdr.esc(m['matched_rule'] or '')}）</span>"
+                         if not m["run_id"] else "")
+            cards += (
+                f"<div style='{border};border-radius:8px;padding:10px;margin-bottom:8px;"
+                f"background:#161d21'>"
+                f"<div style='display:flex;gap:10px;flex-wrap:wrap;align-items:center;"
+                f"font-size:12px'>{src_badge}<span style='color:#e6edf3'>{src_txt}</span>"
+                f"<span class='{it['state_cls']}' style='font-weight:bold'>"
+                f"{it['state_label']}</span>{intent_html}{sev}"
+                f"<span style='color:#9fb3c0;font-size:11px'>"
+                f"{rdr.esc((m['received_at'] or '')[5:16].replace('T', ' '))}</span>"
+                f"{rule_note}<span style='flex:1'></span>{rep_link} {act_link}</div>"
+                f"<div style='margin-top:6px;font-size:13px;color:#9fb3c0'>{preview}</div>"
+                + (f"<div style='margin-top:2px;font-size:11px' class='err'>"
+                   f"原因：{rdr.esc(it['why'])}</div>" if it["why"] else "")
+                + (f"<div style='margin-top:4px;font-size:11px'>{ent_html}</div>"
+                   if ent_html else "")
+                + (f"<details style='margin-top:4px'><summary style='cursor:pointer;"
+                   f"color:#9fb3c0;font-size:11px'>原文与上下文</summary>"
+                   f"<pre>{rdr.esc(text[:1200])}</pre></details>" if len(text) > 100 else "")
+                + "</div>")
+        body = ("<h2>消息中枢 · 统一收件箱</h2>" + flt + stat
+                + _pager("/inbox", {"source": source, "itype": itype, "state": state,
+                                    "kw": kw, "days": days}, total, per, page_n)
+                + (cards or "<p style='color:#9fb3c0'>当前筛选条件下没有消息。</p>"))
+        return page(body)
 
     @app.get("/replies", response_class=HTMLResponse)
     def replies_workbench(page_n: int = 1, per: int = 20):

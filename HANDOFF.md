@@ -545,3 +545,53 @@
   auth_exec，读时推导不迁移）+ /inbox 页 + 导航。
 - 真实验证：真实引擎 run 的 intent 节点质量（mock 契约已验证，真实 LLM 输出需
   观察 confidence 分布与降级触发）；domain 标签对真实 skill 注入命中的影响。
+
+# 交接存档追加（2026-12-20 · 统一消息中枢 Phase 1 批次三：D6 收件箱读视图）
+
+## 背景
+- 设计 §3.3/§5.1 落地：统一收件箱 /inbox 聚合私聊/@我/报警群三来源，读时推导
+  统一处理状态（messages → runs → alerts → auth_exec 实时投影），不新增状态列、
+  不迁移数据、无双写不一致风险。Phase 1 为读视图：动作仍留在旧页
+  （/alerts /replies /private /authlist），收件箱提供筛选与钻入；动作区迁移是
+  Phase 3。
+
+## 已交付（v24 57 项 + 全量回归 v1-v24 全绿）
+1. 【inbox.py 新模块】derive_state 统一状态推导全矩阵（设计 §3.3 表逐行）：
+   无 run 跳过类→已忽略 / 非跳过→待分析；run running→分析中；写执行
+   failed/rejected→需人工介入、executing→执行中、pending_confirm→执行待授权；
+   message_write pending_reply→回复待确认（ts 早于过期阈值→已过期）、replied→
+   已回复闭环、rejected→已忽略、skipped（无发送通道）→需人工介入；run
+   failed/engine_unavailable→失败可重试；alerts pending→异常待处理（优先于已执行，
+   仍有待确认项）；写执行 executed 且报警无 pending→已执行闭环；acked→已确认
+   闭环；ignored→已忽略；兜底→已分析无问题。derive_source 来源判定（私聊/@我/
+   报警）；severity_of 取最重 P0-P3；collect 读时组装（SQL 拉近 N 天 messages
+   JOIN runs，批量查 alerts/auth_exec 按类分箱，内存过滤五维
+   source/itype/state/kw/days，需人工介入置顶）；why 失败原因（needs_human→
+   reject_reason、failed_retry→run error_msg，截断 120 字）；entities_of 实体
+   提取；action_href 按状态给出旧页处理入口；state_counts 分组计数。
+2. 【webapp.py】主导航增「消息中枢」入口；/inbox 页（inbox_hub）：筛选表单
+   （来源/意图类型/状态分组含计数/时间窗/关键词）、统计行（需人工介入置顶
+   标红）、消息卡片（来源徽标私聊紫/@我灰/报警橙、统一状态徽标、意图标签
+   [咨询]/[执行]/[未分类]+ask 摘要、异常等级、时间、跳过消息规则注记、报告
+   链接、钻入 action_href、preview 100 字、失败原因行、实体标签、原文
+   details 折叠、needs_human 红边框）、分页透传筛选参数。
+3. 【intent.py】intent_of 兼容 dict 行（inbox collect 传 dict 而非 sqlite Row）。
+
+## 测试与验证
+- tests/test_v24_inbox.py（57 项）：derive_state 全矩阵 21 项（设计表逐行，含
+  报警 pending 优先于已执行）；辅助推导 11 项（来源/severity/entities/
+  action_href）；E2E（pipeline 私聊真实链路产出 + 7 条定向 fixture：acked 闭环/
+  执行待授权/失败可重试/需人工介入/重复报警跳过/@我咨询）；/inbox 页渲染
+  （导航入口、状态徽标、置顶标红含原因、意图标签、来源徽标、筛选区、钻入链接、
+  规则注记）；五维筛选逐项；私聊真实链路推导为回复待确认 + 意图列落库；旧三页
+  零回归（/alerts /replies /private 照常渲染 + 筛选参数透传）。
+- 全量回归 v1-v24（25 个测试文件）全部 exit 0。
+
+## 遗留与下一步
+- Phase 1 收尾：真实数据渲染验证（用户自验 /inbox 真实消息状态分布后清理
+  待验证事项）。
+- Phase 2（工具知识库）：tools.yaml + /tools 页 + 首条迁移（ateye 工具）→
+  action.tool_id 引用 → 执行链三级卡片 → 方案草稿沉淀闭环。
+- Phase 3（动作迁移与收敛）：收件箱动作区迁移（确认回复/授权执行/忽略/登记
+  需求/沉淀方案）→ 旧页重定向（/replies→/inbox?state=reply 等）→ 导航收敛为
+  「消息中枢」单项。
