@@ -83,6 +83,12 @@ class DB:
                 self.conn.execute(f"ALTER TABLE messages ADD COLUMN {col} TEXT")
             except Exception:
                 pass
+        # D3 意图分类落库（统一消息中枢批次二）：预判/AI 理解层收敛结果（旧行 NULL=unknown）
+        for col in ("intent_type", "intent_json"):
+            try:
+                self.conn.execute(f"ALTER TABLE messages ADD COLUMN {col} TEXT")
+            except Exception:
+                pass
         for idx, sql in [
             ("idx_runs_started", "CREATE INDEX IF NOT EXISTS idx_runs_started ON runs(started_at)"),
             ("idx_alerts_created", "CREATE INDEX IF NOT EXISTS idx_alerts_created ON alerts(created_at)"),

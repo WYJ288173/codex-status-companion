@@ -86,9 +86,18 @@ a. 用 sunfire-cli skill 按应用（如 change-flight-tp）与标题时间点�
 b. 基于回查到的明细做根因与影响面分析，evidence 记录 sf 查询动作与明细摘录；同根因于近期已分析报警时可引用既有报告并说明关联；
 c. 回查不到明细时 conclusion 标注"标题报警，明细未查到"，只给排查方向，禁止编造指标数值。
 
+意图分类（每条消息必判；回复是所有消息的终点，分类决定处置路径而非是否回复）：
+- consult=纯问答：对方要答案/解释/确认，全程零动作（如「reShop 是否支持指定仓位报价」）；
+- execute=执行+回答：对方要动作（查报警判问题、订正数据、修复故障、处理工单），分析后按
+  结论分三岔路（无问题→回复依据；有问题→走方案解决后回复；无法解决→标注升级人工）。
+- execute 判定必须精确（用户已确认原则）：仅在消息明确要求动作且语义证据充分时给出且
+  confidence ≥ 0.8；不确定时一律 consult（最差原则：宁可只回答不执行）。
+- 上下文中 extra.pre_intent 是代码预判粗标签（仅看字面），你须按语义独立判定并覆盖它。
+
 取证完成后严格只输出 JSON：
 {{"normal": bool, "conclusion": str（一句话明确结论+依据，≤60字，精炼不啰嗦）,
 "summary": str（列表展示用的极简摘要，≤30字，只说结论不谈过程；含订单号或批量提醒时可放宽到40字）,
+"intent": {{"type": "consult|execute", "confidence": 0.0-1.0, "ask": "一句话转述对方要什么（≤30字）", "reason": "分类依据（一句话）", "entities": {{"order_ids": [], "modify_ids": [], "trace_ids": [], "alert_codes": [], "amounts": []}}}},
 "evidence": [{{"action": str（排查动作，如 flyeye-log-query skill 查询 eagleEyeId=xxx）, "finding": str（关键发现/日志摘录，详细完整，含关键数值与原文摘录）, "source_type": str（code|yuque|report|log|monitor_raw，证据来源类型）, "source_ref": str（可回溯引用：代码 文件路径:行号 / 语雀链接 / 历史报告 run-xxx / 日志时间戳+应用名 / 报警原文）, "strength": str（A|B，可回溯到具体代码行/语雀文档/历史报告为A，仅描述性记录为B）}}],
 "anomalies": [{{"severity": "P1|P2|P3", "summary": str（≤30字精炼概括）}}],
 "suggestions": [{{"app": str（责任方：域内写应用名如 change-flight-tp；外部域写域/团队名如 行业平台/供应商渠道）, "feature": str（≤15字，问题点或修复点）, "action_type": "notify_external|tech_requirement", "action": str（一句话解决方向≤40字）, "params": {{}}}}],
@@ -101,6 +110,17 @@ c. 回查不到明细时 conclusion 标注"标题报警，明细未查到"，只
 上下文：{context}"""
 
 
+def _mock_intent(ctx_text, itype, conf):
+    m = re.search(r"订单[号:]?\s*(\d{10,20})", ctx_text)
+    ids = re.findall(r"\b\d{10,20}\b", ctx_text)
+    entities = {"order_ids": list(dict.fromkeys(([m.group(1)] if m else []) + ids))[:5],
+                "modify_ids": [], "trace_ids": [], "alert_codes": [], "amounts": []}
+    return {"type": itype, "confidence": conf,
+            "ask": ("mock：请判定该异常并给出处理" if itype == "execute"
+                    else "mock：请回答该咨询问题"),
+            "reason": "mock 意图分类", "entities": entities}
+
+
 def _mock_analyze(ctx_text, source):
     if "金额不一致" in ctx_text or "REFUND_FEE_MISMATCH" in ctx_text:
         m = re.search(r"订单[号:]?\s*(\d{10,20})", ctx_text)
@@ -109,6 +129,7 @@ def _mock_analyze(ctx_text, source):
             "normal": False,
             "summary": "发现退票费金额不一致异常",
             "conclusion": "订单退票费与规则计算值不一致，差异 45 元，疑似回填错误，需订正。",
+            "intent": _mock_intent(ctx_text, "execute", 0.9),
             "evidence": [{"action": "mock 核对订单费用", "finding": "实收退票费 145 元，规则应退 100 元，差异 45 元"}],
             "anomalies": [{"severity": "P2", "summary": f"订单 {order} 退票费与规则计算值不一致，差异 45 元"}],
             "suggestions": [{"app": "flyrp", "feature": "退票费金额不一致订正",
@@ -120,6 +141,7 @@ def _mock_analyze(ctx_text, source):
             "normal": False,
             "summary": "国际改签状态流转审计告警，状态不一致",
             "conclusion": "改签单 orderStatus=改签成功 但 bizStatus=30 子状态异常，状态流转不一致，需核对订正。",
+            "intent": _mock_intent(ctx_text, "execute", 0.95),
             "evidence": [{"action": "mock 解析审计播报", "finding": "命中告警码 TRP_INTER_MODIFY_STATUS_ADUIT，BCP 资损审计"},
                          {"action": "mock 状态核对", "finding": "orderStatus=改签成功, payStatus=转交易成功, bizStatus=30(卖家待出票)，子状态异常"}],
             "anomalies": [{"severity": "P2", "summary": "国际改签状态流转不一致（bizStatus=30）"}],
@@ -131,6 +153,7 @@ def _mock_analyze(ctx_text, source):
         return {
             "normal": False,
             "summary": "审计问题确认：存在需订正数据",
+            "intent": _mock_intent(ctx_text, "execute", 0.85),
             "anomalies": [{"severity": "P3", "summary": "审计发现待订正数据项"}],
             "suggestions": [{"app": "ateye", "feature": "改签单subStatus订正（trp Ateye）",
                              "action_type": "data_correction",
@@ -139,6 +162,7 @@ def _mock_analyze(ctx_text, source):
     return {"normal": True,
             "summary": "分析完成，未发现异常",
             "conclusion": "【域内问题】经核对上下文无异常指标与错误日志，判定无问题。",
+            "intent": _mock_intent(ctx_text, "consult", 0.7),
             "evidence": [{"action": "mock 上下文核对", "finding": "无报警指标/错误日志命中",
                           "source_type": "code",
                           "source_ref": "change-flight-tp/src/main/java/com/mock/MockService.java:10",
@@ -322,16 +346,20 @@ async def run_profile(cfg, db, name, prompt, run_id=None, extract=None, timeout=
                              timeout=timeout, extract=extract)
 
 
-def _skill_hints(cfg, ctx_text):
+def _skill_hints(cfg, ctx_text, pre_type=None):
     """模式 A（PRD V5 / 技术方案 V2 §2.3）：按上下文关键词注入已登记 read 的 skill 摘要（≤3 个）。
-    仅策略文件登记过的只读 skill 才注入（未登记一律默认拒绝）；无命中返回空串，对存量分析零影响。"""
+    仅策略文件登记过的只读 skill 才注入（未登记一律默认拒绝）；无命中返回空串，对存量分析零影响。
+    D3（设计 §3.2）：pre_type 为预判意图粗标签时按 domain 过滤候选池
+    （consult→consult-biz、execute→forensics，未打标签 skill 照常参与）。"""
     try:
         from . import skillregistry as sreg
+        from .intent import INTENT_DOMAINS
         policy = sreg.load_policy(cfg)
         if not policy["_file_exists"]:
             return ""
         kws = re.findall(r"[\u4e00-\u9fff]{2,4}|[A-Za-z][A-Za-z_-]{3,}", ctx_text)[:60]
-        hits = sreg.search(kws, policy=policy, limit=3)
+        domain = INTENT_DOMAINS.get(pre_type) if pre_type in ("consult", "execute") else None
+        hits = sreg.search(kws, policy=policy, limit=3, domain=domain)
     except Exception:
         return ""
     if not hits:
@@ -343,13 +371,14 @@ def _skill_hints(cfg, ctx_text):
 
 async def analyze(cfg, db, context: dict, run_id):
     ctx_text = context.get("text", "") + " " + json.dumps(context.get("extra", {}), ensure_ascii=False)
+    pre = context.get("extra", {}).get("pre_intent") or {}
     if cfg.mock:
         await asyncio.sleep(0.2)
         result = _mock_analyze(ctx_text, context.get("source"))
         engine, version = "mock-qoder", "1.20.0"
     else:
         prompt = PROMPT_TEMPLATE.format(context=ctx_text)
-        hint = _skill_hints(cfg, ctx_text)
+        hint = _skill_hints(cfg, ctx_text, pre_type=pre.get("type"))
         if hint:
             prompt += hint
         result, engine, model = await _run_with_downgrade(cfg, db, prompt, run_id)

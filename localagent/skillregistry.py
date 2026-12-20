@@ -88,12 +88,25 @@ def risk_of(skill_name, policy):
     return policy["defaults"]["unknown_risk"], False
 
 
-def search(keywords, skill_dir=None, policy=None, limit=3, risk="read"):
+def domain_of(skill_name, policy):
+    """返回 skill 的 domain 标签（策略可选字段，如 consult-biz / forensics），未标注为 None。"""
+    ent = (policy or {}).get("skills", {}).get(skill_name)
+    if isinstance(ent, dict) and ent.get("domain"):
+        return str(ent["domain"])
+    return None
+
+
+def search(keywords, skill_dir=None, policy=None, limit=3, risk="read", domain=None):
     """按关键词检索 description 命中的 skill。只返回策略中登记为指定风险的 skill
-    （未登记一律不注入 prompt，与 unknown_risk=write 的默认拒绝一致）。"""
+    （未登记一律不注入 prompt，与 unknown_risk=write 的默认拒绝一致）。
+    domain 给定时（D3 预判意图驱动，设计 §3.2）：domain 标签匹配者优先，未打标签
+    skill 沿用关键词选取参与，其他 domain 标签的 skill 过滤出局。"""
     pool = scan(skill_dir)
     pol = policy or {"defaults": {"unknown_risk": "write"}, "skills": {}}
     pool = [s for s in pool if risk_of(s["name"], pol) == (risk, True)]
+    if domain:
+        pool = ([s for s in pool if domain_of(s["name"], pol) == domain]
+                + [s for s in pool if domain_of(s["name"], pol) is None])
     hits = []
     for s in pool:
         text = (s["name"] + " " + s["description"]).lower()

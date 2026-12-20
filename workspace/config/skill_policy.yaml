@@ -3,35 +3,38 @@
 # read  = 只读取证/分析，可注入分析 prompt 或直接经只读引擎档案调用
 # write = 产生外部副作用（建需求/建 CR/部署/发消息等），调用前必须过 auth_exec 授权确认
 # 首次登记按名称前缀批量归类：*-deploy/*-publish/*-create/ateye-switch → write；*-query/*-analysis/*-distill → read
+# domain（D3 意图驱动选取，设计 §3.2，可选）：
+#   consult-biz = 业务咨询解答类（consult 意图优先注入）；forensics = 排查取证类（execute 意图优先注入）
+#   未打标签的 skill 两种意图均按关键词照常参与
 defaults:
   unknown_risk: write
 skills:
   # ---- 只读取证（模式 A 可注入分析 prompt）----
-  change-refund-knowledge-query: {risk: read}
-  change-refund-business-analysis: {risk: read}
-  change-refund-tech-brainstorm: {risk: read}
-  change-refund-tech-design: {risk: read}
-  change-refund-plan-writing: {risk: read}
-  change-refund-qa-review: {risk: read}
-  change-refund-self-review: {risk: read}
-  change-refund-case-report: {risk: read}
-  change-flight-business-analysis: {risk: read}
+  change-refund-knowledge-query: {risk: read, domain: consult-biz}
+  change-refund-business-analysis: {risk: read, domain: consult-biz}
+  change-refund-tech-brainstorm: {risk: read, domain: consult-biz}
+  change-refund-tech-design: {risk: read, domain: consult-biz}
+  change-refund-plan-writing: {risk: read, domain: consult-biz}
+  change-refund-qa-review: {risk: read, domain: consult-biz}
+  change-refund-self-review: {risk: read, domain: consult-biz}
+  change-refund-case-report: {risk: read, domain: consult-biz}
+  change-flight-business-analysis: {risk: read, domain: consult-biz}
+  refund-business-analysis: {risk: read, domain: consult-biz}
   change-flight-tech-kb-update: {risk: read}
   change-flight-outlet-inventory: {risk: read}
-  flyeye-log-query: {risk: read}
-  flyeye-order-db-query: {risk: read}
-  flight-refund-change-db-assets: {risk: read}
-  flight-refund-funds-analysis: {risk: read}
-  flight-order-data-query: {risk: read}
-  flightchange-order-query: {risk: read}
-  refund-business-analysis: {risk: read}
-  sunfire-cli: {risk: read}
-  ali-middleware: {risk: read}
-  change-log-ansisly: {risk: read}
-  log-analyzer: {risk: read}
-  kqs-replay-analysis: {risk: read}
+  flyeye-log-query: {risk: read, domain: forensics}
+  flyeye-order-db-query: {risk: read, domain: forensics}
+  flight-refund-change-db-assets: {risk: read, domain: forensics}
+  flight-refund-funds-analysis: {risk: read, domain: forensics}
+  flight-order-data-query: {risk: read, domain: forensics}
+  flightchange-order-query: {risk: read, domain: forensics}
+  sunfire-cli: {risk: read, domain: forensics}
+  ali-middleware: {risk: read, domain: forensics}
+  change-log-ansisly: {risk: read, domain: forensics}
+  log-analyzer: {risk: read, domain: forensics}
+  kqs-replay-analysis: {risk: read, domain: forensics}
   memory: {risk: read}
-  change-refund-knowledge-query-biz: {risk: read}
+  change-refund-knowledge-query-biz: {risk: read, domain: consult-biz}
   # ---- 写操作（模式 B/C：授权确认后解锁）----
   aone-requirement-create: {risk: write, confirm: pending_confirm}
   change-refund-branch-prep: {risk: write, confirm: pending_confirm}

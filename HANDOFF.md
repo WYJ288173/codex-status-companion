@@ -498,3 +498,50 @@
 # 待真实验证事项（批次一追加）
 - [ ] **D1 采集过滤生产生效**（2026-12-20 记录）：真实未配置群 @我消息被拒且审计
   拒因为 msg_dropped_not_configured；启用一个 mode=at_me 真实群验证 @我采集直连。
+
+# 交接存档追加（2026-12-20 · 统一消息中枢 Phase 1 批次二：D3 意图分类）
+
+## 背景
+- 设计 §3.1 意图分层落地：路由预判层（消息采集后、调用 AI 引擎前，纯代码关键词/
+  格式匹配打粗标签，毫秒级）+ AI 理解层（分析 run 结论 JSON intent 节点，覆盖预判）。
+- Q2 精确性原则（用户已确认）：intent.type=execute 仅当明确动作诉求且 confidence ≥
+  0.8；未达标一律降级 consult（最差原则：宁可只回答不执行）；兜底标签永不构成执行
+  依据（执行链触发依据是分析结论+方案匹配+授权，不是意图标签）。
+
+## 已交付（v23 41 项 + 全量回归 v1-v23 全绿）
+1. 【intent.py 新模块】pre_classify 预判层（报警/审计解析命中或报警格式→execute、
+   动作动词+单号→execute、问句特征→consult、无显著特征→unknown）；finalize_intent
+   统一收敛（AI intent 节点优先，execute 且 conf ≥ 0.8 才保留，低置信降级 consult
+   并落 downgraded 标记；引擎无节点回退预判标签，FALLBACK_CONF=0.3 +
+   source=pre_classify_fallback）；intent_of 读行兼容 NULL/损坏。
+2. 【engine.py】PROMPT_TEMPLATE 增意图分类说明（含 Q2 精确性原则与「按语义独立
+   判定并覆盖 extra.pre_intent」）与 intent 输出节点（type/confidence/ask/reason/
+   entities）；_mock_analyze 四分支各带 intent（报警类 execute 0.9/0.95/0.85、
+   正常 consult 0.7，entities 提取订单号）；_skill_hints 增 pre_type 参数按
+   INTENT_DOMAINS 过滤候选域（consult→consult-biz、execute→forensics）。
+3. 【db.py】messages 表 ALTER 增 intent_type/intent_json 可空列（旧行 NULL=unknown）。
+4. 【skillregistry.py】domain_of 读取策略可选 domain 标签；search 增 domain 参数
+   （domain 匹配优先、未打标签 skill 照常关键词参与、其他 domain 过滤出局）。
+5. 【pipeline.py】process/_process_private 构造 item 时打预判标签随 pre_intent
+   传递；_analyze_items 把 pre_intent 塞进引擎 extra、分析成功后 _store_intent
+   统一收敛落库（messages UPDATE WHERE run_id）并回写 result 使报告侧车一致、
+   EngineUnavailable/Exception 路径回退预判低置信；intent/classified 审计。
+6. 【reports.py】报告 JSON 侧车增 intent 节点（收敛后结果）。
+7. 【skill_policy.yaml】read skill 打 domain 标签：业务咨询解答类 consult-biz
+   （business-analysis/knowledge-query/tech-design 等 11 个）、排查取证类
+   forensics（flyeye-log-query/sunfire-cli/db-assets/funds-analysis 等 11 个）；
+   未打标签（memory 等）两种意图照常参与。
+
+## 测试与验证
+- tests/test_v23_intent_classification.py（41 项）：预判矩阵、finalize 收敛
+  （阈值/降级/AI 覆盖预判双向/回退低置信）、intent_of 兼容、domain 选取过滤、
+  _skill_hints 预判注入过滤、prompt 契约、mock intent、DB 迁移、pipeline 全链路
+  （预判随 extra 传入、AI 覆盖、落库、报告侧车一致、低置信降级、EngineUnavailable
+  回退预判）。
+- 全量回归 v1-v23（24 个测试文件）全部 exit 0。
+
+## 遗留与下一步
+- 批次三（V24 D6 收件箱读视图）：统一状态推导器（messages→runs→alerts→
+  auth_exec，读时推导不迁移）+ /inbox 页 + 导航。
+- 真实验证：真实引擎 run 的 intent 节点质量（mock 契约已验证，真实 LLM 输出需
+  观察 confidence 分布与降级触发）；domain 标签对真实 skill 注入命中的影响。

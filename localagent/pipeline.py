@@ -3,6 +3,7 @@ import json
 import os
 
 from . import authlist, correlate, engine, reports
+from . import intent as intentmod
 from . import solutions as solmod
 from .db import new_id, now
 from .matcher import match_alert, parse_sunfire_alert, parse_audit_broadcast, Cooldowns
@@ -223,10 +224,14 @@ class Pipeline:
 
         codes = [it["code"] for it in audit_parsed["items"]] if audit_parsed else []
         matched_sols = solmod.find_solutions_for_codes(self.cfg.solutions, codes)
+        # D3 预判层（设计 §3.1）：路由后、分析前打粗标签；报警/审计命中即 execute
+        pre_label, pre_reason = intentmod.pre_classify(msg["text"], parsed, audit_parsed)
         item = {"msg": msg, "entry": entry, "rule_hit": rule_hit, "trigger": trigger,
                 "source": source, "parsed": parsed, "audit_parsed": audit_parsed,
                 "audit_json": audit_json, "codes": codes, "matched_sols": matched_sols,
-                "arrived_at": now()}
+                "arrived_at": now(),
+                "pre_intent": ({"type": pre_label, "reason": pre_reason}
+                               if pre_label in ("consult", "execute") else None)}
 
         # 同群聚合窗口：短时间连续报警合并为一次分析、一条统一回复，避免逐条刷屏；
         # @我 与审计播报即时处理不聚合；no_aggregate（模拟注入）直通
@@ -253,6 +258,15 @@ class Pipeline:
             return {"handled": True, "batched": True, "batch_size": len(b["items"])}
         return await self._analyze_items([item])
 
+    def _store_intent(self, run_id, ai_intent, pre):
+        """D3 意图落库（设计 §3.1）：finalize_intent 统一收敛后写入 messages 意图列，
+        返回收敛结果 dict（成功路径回写报告侧车用）。"""
+        itype, ijson = intentmod.finalize_intent(
+            ai_intent, (pre or {}).get("type"), (pre or {}).get("reason", ""))
+        self.db.exec("UPDATE messages SET intent_type=?, intent_json=? WHERE run_id=?",
+                     itype, ijson, run_id)
+        return json.loads(ijson)
+
     async def _analyze_items(self, items):
         """对 1 条或聚合批内多条报警执行一次分析：批内报警合并文本、共用一个 run、
         只产出一条统一回复。"""
@@ -278,6 +292,8 @@ class Pipeline:
             text = msg["text"]
 
         run_id = new_id("run")
+        # D3：预判粗标签以批内第一条为准（合并文本共用一个 run/意图）
+        pre = first.get("pre_intent") or {}
         db.insert("runs", run_id=run_id, task_id=first["entry"]["id"], trigger_type=trigger,
                   source=msg["group"], status="running", engine=None, engine_version=None,
                   started_at=now(), finished_at=None, report_path=None, error_msg=None,
@@ -321,6 +337,7 @@ class Pipeline:
                                          "audit_broadcast": audit_parsed,
                                          "alert_codes": codes,
                                          "correlation": corr,
+                                         "pre_intent": pre or None,
                                          "matched_solutions": [
                                              {"code": x["code"], "write_gate": bool(x.get("enabled")),
                                               "write_entry_id": x.get("write_entry_id")}
@@ -329,11 +346,13 @@ class Pipeline:
             # 引擎资源不可用（额度/限流/鉴权）：非分析失败，不写报告、不产报警，保留消息待重跑
             db.update("runs", "run_id", run_id, status="engine_unavailable",
                       finished_at=now(), error_msg=str(e)[:500])
+            self._store_intent(run_id, None, pre)
             db.audit("engine", "engine_unavailable_run", msg["group"], str(e)[:300], run_id)
             self.notifier.toast(f"{msg['group']} 引擎资源不可用，可重试")
             return {"handled": False, "reason": "engine_unavailable", "run_id": run_id}
         except Exception as e:
             db.update("runs", "run_id", run_id, status="failed", finished_at=now(), error_msg=str(e))
+            self._store_intent(run_id, None, pre)
             fail_result = {"normal": False,
                            "conclusion": f"AI 分析引擎执行失败，未产出结论。失败原因：{e}",
                            "anomalies": [{"severity": "P3", "summary": f"分析引擎执行失败：{e}"}],
@@ -345,6 +364,13 @@ class Pipeline:
             self.notifier.raise_alerts(run_id, msg["group"], fail_result["anomalies"])
             return {"handled": True, "run_id": run_id, "status": "failed"}
 
+        # D3 统一收敛落库：AI 理解层优先（execute 需 confidence ≥ 0.8，Q2 精确性原则），
+        # 收敛结果回写 result 使报告侧车与库内一致
+        fin = self._store_intent(run_id, result.get("intent"), pre)
+        result["intent"] = fin
+        db.audit("intent", "classified", msg["group"],
+                 f"type={fin['type']} conf={fin.get('confidence')} source={fin.get('source', 'ai')}",
+                 run_id)
         if corr:
             result["correlation"] = corr
             if correlate.apply_batch_escalation(result, corr):
@@ -722,10 +748,13 @@ class Pipeline:
         # 消息与 run 统一由 _analyze_items 落库（带私聊会话字段），
         # 此处不预插入：避免出现双 run（消息指向孤儿 running run、草稿挂在分析 run）
         db.audit("dingtalk", "private_matched", msg["group"], text[:80], None)
+        pre_label, pre_reason = intentmod.pre_classify(text)
         item = {"msg": msg, "entry": {"id": "private-direct"}, "rule_hit": "private_direct",
                 "trigger": "dingtalk_private", "source": "private_qa", "parsed": None,
                 "audit_parsed": None, "audit_json": None, "codes": [], "matched_sols": [],
-                "arrived_at": now()}
+                "arrived_at": now(),
+                "pre_intent": ({"type": pre_label, "reason": pre_reason}
+                               if pre_label in ("consult", "execute") else None)}
         return await self._analyze_items([item])
 
     def _gate_evaluate(self, group, result, run_id, source_text="", received_at="", ctx=None):
