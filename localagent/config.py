@@ -38,6 +38,11 @@ class Config:
         return solmod.load_solutions(self.workspace)
 
     @property
+    def tools(self):
+        from . import toolkb
+        return toolkb.load_tools(self.workspace)
+
+    @property
     def engines(self):
         return self.agent.get("engines", {"default": "qoder", "list": []})
 

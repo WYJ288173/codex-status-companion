@@ -1,0 +1,32 @@
+tools:
+- id: trp-ateye-modify-substatus
+  name: 修改改签单 subStatus
+  type: command
+  app: trp
+  platform: ateye
+  env: online
+  risk: write
+  exec_channel: ateye-write-modify-substatus
+  invoker: 修改改签单subStatus
+  node_group: trphost_spe
+  unit: center
+  params:
+  - key: modifyId
+    desc: 改签单号
+    source: 消息实体（审计播报 C单号）或引擎取证结论
+    validation: '^\d{6,20}$'
+  - key: subStatus
+    desc: 业务子状态码
+    source: 方案固定值（61）；引擎建议须白名单内
+    values:
+      '61': 与 orderStatus=改签成功、payStatus=转交易成功 对齐的订正态
+    validation: '^[0-9A-Za-z_]{1,32}$'
+  preconditions:
+  - 先取证核对改签单 orderStatus/payStatus/bizStatus 与播报一致
+  side_effects: 订正改签单业务子状态，影响卖家出票流转
+  verification: 订正后复核查询改签单状态一致性
+  usage_notes: 仅限 nodeGroup=trphost_spe 且 unit=center 的机器；单次任务最多执行 1
+    次写操作
+  updated_at: '2026-12-20'
+  source_note: 首条迁移自方案 TRP_INTER_MODIFY_STATUS_ADUIT（ateye-write-modify-substatus
+    命令模板反解 invoker/node_group/params 骨架 + 语义字段补齐入库）

@@ -15,6 +15,7 @@ solutions:
   - type: ateye_write
     name: 订正改签单subStatus
     write_entry_id: ateye-write-modify-substatus
+    tool_id: trp-ateye-modify-substatus
     app: ateye
     feature: 改签单subStatus订正（trp Ateye）
     params:

@@ -595,3 +595,54 @@
 - Phase 3（动作迁移与收敛）：收件箱动作区迁移（确认回复/授权执行/忽略/登记
   需求/沉淀方案）→ 旧页重定向（/replies→/inbox?state=reply 等）→ 导航收敛为
   「消息中枢」单项。
+
+# 交接存档追加（2026-12-20 · 统一消息中枢 Phase 2 批次四：D5 工具知识库基建）
+
+## 背景
+- 设计 §4.2 落地首批：Tool KB 三库解耦（solutions=何时用 / tools.yaml=用什么
+  工具做、参数怎么构造 / auth_list=允不允许执行，授权语义终检不变）。本批次
+  为基建：schema + /tools 页 + 首条迁移 + action.tool_id 引用并存过渡——
+  执行行为零改动（L2 解析与三级卡片在批次五）。
+
+## 已交付（v25 50 项 + 全量回归 v1-v25 全绿）
+1. 【toolkb.py 新模块】load/save/get_tool；validate_tool schema 校验（必填
+   id/name/type/exec_channel、type ∈ command|skill、risk ∈ read|write、
+   skill 类须含 skill 字段且注册表防幻觉、params 须为含 key 对象列表、
+   id 唯一）；resolve 并存过渡入口（action 有 tool_id 且 KB 命中返回条目，
+   否则 None 走 write_entry_id 直连）；channel_status 授权通道状态灯
+   （条目不存在/停用/过期/次数耗尽/已启用——列表展示预检，终检仍走
+   check_write 全量校验）；params_table（values 键转 str）。
+2. 【workspace/kb/tools.yaml 首条迁移】trp-ateye-modify-substatus：从现有唯一
+   方案 TRP_INTER_MODIFY_STATUS_ADUIT 的 ateye-write-modify-substatus 命令
+   模板反解 invoker/node_group/unit + 授权白名单键与正则对齐 + 语义字段
+   （params 来源/取值说明、preconditions、side_effects、verification、
+   usage_notes）入库。
+3. 【solutions.yaml】ateye_write 动作增 tool_id: trp-ateye-modify-substatus
+   （并存过渡：执行计划 build_execution_plan 行为不变，仍 write_entry_id 直连）。
+4. 【webapp.py】主导航增「工具库」入口；/tools 页（列表：id/名称/类型/应用·
+   平台+invoker·nodeGroup·unit 或 skill 反查/环境/风险/exec_channel 状态灯/
+   参数表/前置·副作用·复核/操作；编辑保存前 confirm + schema 校验 + 审计
+   tool_edited）；/api/tools/add|edit|delete（YAML prompt 编辑模式复用
+   /solutions 交互；skill 类入库时反查 skillregistry 防幻觉拒绝）；
+   /solutions 页动作行展示「工具库 {tool_id}」引用；/skills 页 skill 条目增
+   「已入工具库」标记。
+5. 【config.py】cfg.tools 属性热加载 workspace/kb/tools.yaml。
+
+## 测试与验证
+- tests/test_v25_toolkb.py（50 项）：首条迁移三库对齐（invoker/node_group/
+   unit 与命令模板、params 与白名单键/正则一致）、tool_id 引用与 resolve
+   并存过渡、执行计划行为不变、模块单元（load/save/get_tool/validate 全
+   矩阵/channel_status 四态/params_table）、/tools 页渲染（导航/列表/状态灯/
+   参数语义/取值约束/前置副作用复核/invoker）、/api/tools CRUD（skill 类
+   入库、重复 id 拒绝、防幻觉拒绝、缺必填拒绝、编辑刷新、删除、三类审计
+   落库）、/skills 已入工具库标记、/solutions 与 /authlist 零回归。
+- 全量回归 v1-v25（26 个测试文件）全部 exit 0。
+
+## 遗留与下一步
+- 批次五（V26 D4 执行链三级视图）：/inbox 消息详情页 + 执行链卡片
+  （L1 方案命中 / L2 工具+参数预览构造：消息实体+引擎建议+方案固定值+KB
+  校验 / L3 授权状态）+ 引擎工具 KB 摘要注入。
+- 批次六（V27 P5 方案草稿沉淀闭环）：candidate_solution 节点 + 详情页
+  「沉淀为方案」按钮 + sadd 入库（enabled: false）+ tool_id 存在性校验。
+- 待真实验证：/tools 页真实数据浏览；skill 类工具真实入库（如
+  aone-requirement-create）后 exec_channel skill-task-aone 的授权语义走查。

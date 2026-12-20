@@ -32,7 +32,7 @@ input,select{background:#0f1417;color:#e6edf3;border:1px solid #22303a;border-ra
 <b style="color:#00c16a">●</b> <b>LocalAgent 管理页面</b>
 <a href="/">状态</a><a href="/inbox">消息中枢</a><a href="/history">历史记录</a><a href="/alerts">报警中心 {badge}</a>
 <a href="/replies">待回复工作台</a><a href="/private">私聊收件箱</a><a href="/dev">开发需求</a><a href="/skills">Skill 名单</a>
-<a href="/reports">报告</a><a href="/authlist">授权清单</a><a href="/solutions">方案库</a><a href="/groups">钉群配置</a><a href="/audit">审计日志</a><a href="/storage">存储管理</a>
+<a href="/reports">报告</a><a href="/authlist">授权清单</a><a href="/solutions">方案库</a><a href="/tools">工具库</a><a href="/groups">钉群配置</a><a href="/audit">审计日志</a><a href="/storage">存储管理</a>
 </header><main>{body}</main><script>
 async function ignoreAll(kind,button,count){
 const label=kind==='alerts'?'待确认报警':'待回复';
@@ -2049,9 +2049,12 @@ alert(j.detail||'已提交');location.reload()}catch(e){alert('提交失败：'+
         """本机 Skill 名单（PRD V5 #4）：枚举 ~/.qoder/skills 及场景、风险分级、接入状态。"""
         from . import skillregistry as sreg
         from .render import esc as _e
+        from . import toolkb
         data = sreg.policy_summary(cfg, db)
         # 分析链路实际引用的 skill（engine.PROMPT_TEMPLATE 指名：P1 记忆 / P2 取证优先）
         referenced = {"memory", "flyeye-log-query", "sunfire-cli", "flight-order-data-query"}
+        in_kb = {t.get("skill") for t in toolkb.load_tools(cfg.workspace)
+                 if t.get("type") == "skill"}
         warn = data.get("skill_warnings")
         parts = []
         if warn:
@@ -2076,6 +2079,8 @@ alert(j.detail||'已提交');location.reload()}catch(e){alert('提交失败：'+
                     risk_html = "<span class='warn'>write 写（需授权）</span>"
                 wired = ("<span class='ok'>分析链路引用</span>" if s["name"] in referenced
                          else "<span style='color:#9fb3c0'>引擎可用</span>")
+                if s["name"] in in_kb:
+                    wired += "　<span class='ok'>已入工具库</span>"
                 desc = _e(s["description"])[:220]
                 if len(_e(s["description"])) > 220:
                     desc += "…"
@@ -2574,6 +2579,8 @@ alert(j.ok?('已同步方案 '+j.code+'（门禁关闭）'):(j.error||'同步失
                     we = entries_by_id.get(a["write_entry_id"])
                     extra = (f" {a['write_entry_id']} <span class='{'ok' if we and we.get('enabled') else 'err'}'>"
                              f"{'已启用' if we and we.get('enabled') else ('已禁用' if we else '条目不存在')}</span>")
+                    if a.get("tool_id"):
+                        extra += (f"　<span style='color:#38bdf8'>工具库 {a['tool_id']}</span>")
                 elif a.get("feature"):
                     extra = f" {a['feature']}"
                 acts_txt += f"<div style='font-size:11px'>· {label}{extra}</div>"
@@ -2711,6 +2718,139 @@ alert(j.ok?('已同步方案 '+j.code+'（门禁关闭）'):(j.error||'同步失
         _reload()
         db.audit("auth", "solution_synced_yuque", obj["code"], url[:200])
         return {"ok": True, "code": obj["code"], "enabled": False}
+
+    @app.get("/tools", response_class=HTMLResponse)
+    def tools_page():
+        """工具知识库（D5，设计 §4.2）：写工具完整语义沉淀——参数怎么构造、
+        前置条件、副作用、复核方法。与 solutions（何时用）/auth_list（允不允许）
+        三库解耦互相引用。编辑保存前校验 + 审计（条目直接影响执行参数构造）。"""
+        from . import render as rdr
+        from . import skillregistry as skreg
+        from . import toolkb
+        tools = toolkb.load_tools(app_ctx.cfg.workspace)
+        entries_by_id = {e.get("id"): e for e in app_ctx.cfg.auth_entries}
+        skills = {s["name"]: s for s in skreg.scan()}
+        policy = skreg.load_policy(app_ctx.cfg)
+        body = """<script>
+async function tadd(){const y=prompt('粘贴新工具 YAML（必含 id/name/type/exec_channel；type=skill 须含 skill 且须在本机注册表）：');if(!y)return;
+const r=await fetch('/api/tools/add',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({yaml:y})});
+const j=await r.json();if(j.error)alert(j.error);location.reload()}
+async function tedit(id){const y=prompt('粘贴该工具的完整 YAML（id/name/type/exec_channel/params/...）：');if(!y)return;
+if(!confirm('确认保存工具 '+id+'？工具条目直接影响执行参数构造。'))return;
+const r=await fetch('/api/tools/edit/'+id,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({yaml:y})});
+const j=await r.json();if(j.error)alert(j.error);location.reload()}
+async function tdel(id){if(!confirm('删除工具 '+id+' ？引用该 tool_id 的方案将回退 write_entry_id 直连。'))return;
+const r=await fetch('/api/tools/delete/'+id,{method:'POST'});const j=await r.json();
+if(j.error)alert(j.error);location.reload()}
+</script>"""
+        body += ("<div class='card'><h2>工具知识库（Tool KB）</h2>"
+                 "<p><button onclick='tadd()'>新增工具</button> "
+                 "<span style='color:#9fb3c0;font-size:12px'>动作用什么工具做：参数构造/前置条件/"
+                 "副作用/复核。授权终检仍在 <a style='color:#38bdf8' href='/authlist'>授权清单</a>；"
+                 "方案引用见 <a style='color:#38bdf8' href='/solutions'>方案库</a>（action.tool_id）</span></p>"
+                 "<table><tr><th>ID</th><th>名称</th><th>类型</th><th>应用/平台</th><th>环境</th>"
+                 "<th>风险</th><th>授权通道</th><th>参数</th><th>语义</th><th>操作</th></tr>")
+        for t in tools:
+            cls, label = toolkb.channel_status(entries_by_id.get(t.get("exec_channel")), db)
+            risk_cls = "err" if t.get("risk") == "write" else "ok"
+            type_txt = {"command": "命令行", "skill": "Skill"}[t.get("type", "")]
+            inv = (f"invoker：{rdr.esc(t['invoker'])}<br>nodeGroup：{rdr.esc(t.get('node_group') or '')}"
+                   f"<br>unit：{rdr.esc(t.get('unit') or '')}" if t.get("type") == "command" else "")
+            if t.get("type") == "skill":
+                sname = t.get("skill") or ""
+                sk = skills.get(sname)
+                srisk = skreg.risk_of(sname, policy)[0] if sname else ""
+                sdom = skreg.domain_of(sname, policy)
+                inv = (f"skill：{rdr.esc(sname)} "
+                       f"<span class='{'ok' if sk else 'err'}'>{'注册表命中' if sk else '本机不存在'}</span><br>"
+                       f"策略风险：{srisk}　domain：{sdom or '未标注'}<br>"
+                       + (f"触发场景：{rdr.esc((sk.get('description') or '')[:60])}" if sk else ""))
+            pt = toolkb.params_table(t)
+            params_txt = "".join(
+                f"<div style='font-size:11px'>· <code style='color:#7ee7b0'>{rdr.esc(p['key'])}</code>"
+                f"：{rdr.esc(p['desc'])}<br><span style='color:#9fb3c0'>来源：{rdr.esc(p['source'])}"
+                + (f"　取值：{rdr.esc('；'.join(f'{k}={v}' for k, v in p['values'].items()))}"
+                   if p["values"] else "")
+                + (f"<br>校验：<code>{rdr.esc(p['validation'])}</code>" if p["validation"] else "")
+                + "</span></div>" for p in pt) or "无"
+            sem = "".join(f"<div style='font-size:11px'>前置：{rdr.esc(x)}</div>"
+                          for x in (t.get("preconditions") or []))
+            sem += "".join(f"<div style='font-size:11px'>副作用：{rdr.esc(t['side_effects'])}</div>"
+                           if t.get("side_effects") else "")
+            sem += (f"<div style='font-size:11px'>复核：{rdr.esc(t['verification'])}</div>"
+                    if t.get("verification") else "")
+            sem += (f"<div style='font-size:11px;color:#9fb3c0'>{rdr.esc(t.get('usage_notes') or '')}</div>"
+                    if t.get("usage_notes") else "")
+            body += (f"<tr><td><code style='color:#7ee7b0'>{rdr.esc(t.get('id', ''))}</code></td>"
+                     f"<td>{rdr.esc(t.get('name', ''))}</td><td>{type_txt}</td>"
+                     f"<td style='font-size:11px'>{rdr.esc(t.get('app', ''))}·{rdr.esc(t.get('platform', ''))}"
+                     f"<br>{inv}</td><td>{rdr.esc(t.get('env', ''))}</td>"
+                     f"<td><span class='{risk_cls}'>{rdr.esc(t.get('risk', ''))}</span></td>"
+                     f"<td style='font-size:11px'>{rdr.esc(t.get('exec_channel', ''))} "
+                     f"<span class='{cls}'>{label}</span></td>"
+                     f"<td style='font-size:11px'>{params_txt}</td>"
+                     f"<td style='font-size:11px'>{sem or '-'}</td>"
+                     f"<td><button class='gray' onclick=\"tedit('{rdr.esc(t.get('id', ''))}')\">编辑</button> "
+                     f"<button class='red' onclick=\"tdel('{rdr.esc(t.get('id', ''))}')\">删除</button></td></tr>")
+        body += ("</table><p style='color:#9fb3c0;font-size:12px'>首条迁移：trp-ateye-modify-substatus "
+                 "（方案 TRP_INTER_MODIFY_STATUS_ADUIT 命令模板反解 + 语义补齐）。</p></div>")
+        return page(body)
+
+    def _tools_validate_and_save(t, existing_id=None, action=""):
+        """新增/编辑共用：YAML 解析 → schema 校验（含 skill 注册表防幻觉）→ 保存 + 审计。"""
+        import yaml as _yaml
+        from . import skillregistry as skreg
+        from . import toolkb
+        tools = toolkb.load_tools(app_ctx.cfg.workspace)
+        if existing_id is not None:
+            old = toolkb.get_tool(tools, existing_id)
+            if old is None:
+                return {"error": "工具不存在"}
+            tools.remove(old)
+        errs = toolkb.validate_tool(t, tools=tools,
+                                    skills=[s["name"] for s in skreg.scan()] or None)
+        if errs:
+            return {"error": "校验失败：" + "；".join(errs)}
+        t.setdefault("updated_at", now())
+        tools.append(t)
+        toolkb.save_tools(app_ctx.cfg.workspace, tools)
+        _reload()
+        db.audit("auth", f"tool_{action or 'saved'}", t.get("id", ""),
+                 f"{t.get('type')}/{t.get('app')}/{t.get('exec_channel')}")
+        return {"ok": True}
+
+    @app.post("/api/tools/add")
+    async def api_tool_add(request: Request):
+        import yaml as _yaml
+        data = await request.json()
+        try:
+            t = _yaml.safe_load(data.get("yaml") or "")
+        except Exception as e:
+            return {"error": f"YAML 解析失败：{e}"}
+        return _tools_validate_and_save(t, action="added")
+
+    @app.post("/api/tools/edit/{tid}")
+    async def api_tool_edit(tid: str, request: Request):
+        import yaml as _yaml
+        data = await request.json()
+        try:
+            t = _yaml.safe_load(data.get("yaml") or "")
+        except Exception as e:
+            return {"error": f"YAML 解析失败：{e}"}
+        return _tools_validate_and_save(t, existing_id=tid, action="edited")
+
+    @app.post("/api/tools/delete/{tid}")
+    def api_tool_delete(tid: str):
+        from . import toolkb
+        tools = toolkb.load_tools(app_ctx.cfg.workspace)
+        old = toolkb.get_tool(tools, tid)
+        if old is None:
+            return {"error": "工具不存在"}
+        tools.remove(old)
+        toolkb.save_tools(app_ctx.cfg.workspace, tools)
+        _reload()
+        db.audit("auth", "tool_deleted", tid)
+        return {"ok": True}
 
     @app.get("/audit", response_class=HTMLResponse)
     def audit_page(days: int = 7, cat: str = ""):
