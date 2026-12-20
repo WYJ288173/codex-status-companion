@@ -75,6 +75,7 @@ def write_report(cfg, db, run_id, result, source, engine, kb_refs=None, audit_li
                         "normal": bool(result.get("normal")), "conclusion": conclusion,
                         "summary": result.get("summary", ""),
                         "intent": result.get("intent"),
+                        "candidate_solution": result.get("candidate_solution"),
                         "evidence": ev, "anomalies": result.get("anomalies", []),
                         "suggestions": [s for s in result.get("suggestions", []) if s],
                         "correlation": result.get("correlation"),

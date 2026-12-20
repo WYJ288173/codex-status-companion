@@ -1474,10 +1474,27 @@ window.addEventListener('load',watchExecuting)
                          f"<span class='{'ok' if s['enabled'] else 'warn'}'>写门禁{'开' if s['enabled'] else '关'}</span></p>")
             if chain["l1_miss"]:
                 rows += ("<p>⚠ <b>未命中方案</b>（告警码 "
-                         + "、".join(rdr.esc(c) for c in chain["l1_miss"])
-                         + "）——方案草稿建议沉淀入口在批次六提供（P5 闭环）</p>")
-            elif not chain["l1"]:
-                rows += "<p style='color:#9fb3c0'>消息无可匹配的告警码。</p>"
+                         + "、".join(rdr.esc(c) for c in chain["l1_miss"]) + "）</p>")
+                cand = (chain.get("report") or {}).get("candidate_solution")
+                if isinstance(cand, dict) and cand.get("code") and cand.get("name"):
+                    import yaml as _y2
+                    preview = _y2.safe_dump({"solutions": [{**cand, "enabled": False}]},
+                                            allow_unicode=True, sort_keys=False, width=100)
+                    rows += ("<script>async function sdraft(mid){"
+                             "if(!confirm('沉淀为方案？入库默认写门禁关闭，不触发任何执行。'))return;"
+                             "const r=await fetch('/api/inbox/solution_draft',{method:'POST',"
+                             "headers:{'Content-Type':'application/json'},body:JSON.stringify({msg_id:mid})});"
+                             "const j=await r.json();alert(j.error||('已入库方案 '+j.code+'（门禁关闭）'));"
+                             "if(j.ok)location.reload()}</script>"
+                             "<details><summary style='cursor:pointer;color:#38bdf8'>方案草稿预览"
+                             "（引擎建议，P5 沉淀闭环）</summary>"
+                             f"<pre style='font-size:11px'>{rdr.esc(preview)}</pre></details>"
+                             f"<p><button onclick='sdraft({json.dumps(m['msg_id'])})'>沉淀为方案</button> "
+                             "<span style='color:#9fb3c0;font-size:11px'>入库后同类告警码下次直接 L1 命中；"
+                             "开启写门禁须人工在 <a style='color:#38bdf8' href='/solutions'>方案库</a> 操作</span></p>")
+                else:
+                    rows += ("<p style='color:#9fb3c0;font-size:12px'>引擎未产出方案草稿"
+                             "（命中方案/咨询类/草稿缺 code、name 时不生成）。</p>")
             for st in chain["l2"]:
                 tool = st.get("tool") or {}
                 tname = (tool.get("name") if tool else
@@ -2784,6 +2801,57 @@ alert(j.ok?('已同步方案 '+j.code+'（门禁关闭）'):(j.error||'同步失
         _reload()
         db.audit("auth", "solution_added", s["code"])
         return {"ok": True}
+
+    @app.post("/api/inbox/solution_draft")
+    async def api_inbox_solution_draft(request: Request):
+        """P5 沉淀闭环（设计 §4.3）：消息报告侧车 candidate_solution → 方案库草稿。
+        服务端取数（客户端只传 msg_id），入库强制 enabled=false（门禁默认关，
+        不触发任何执行）；tool_id 引用未沉淀工具一律拒绝（防幻觉）。"""
+        import json as _json
+        import os as _os
+        from . import solutions as solmod
+        from . import toolkb
+        data = await request.json()
+        mid = (data.get("msg_id") or "").strip()
+        m = db.one("SELECT * FROM messages WHERE msg_id=?", mid) if mid else None
+        if m is None:
+            return {"error": "消息不存在"}
+        if not m["run_id"]:
+            return {"error": "消息无分析记录（run）"}
+        run = db.one("SELECT * FROM runs WHERE run_id=?", m["run_id"])
+        if run is None or not run["report_path"]:
+            return {"error": "消息无分析报告"}
+        try:
+            with open(_os.path.join(app_ctx.cfg.workspace, run["report_path"][:-3] + ".json"),
+                      encoding="utf-8") as f:
+                rep = _json.load(f)
+        except (OSError, ValueError):
+            return {"error": "报告侧车缺失或损坏"}
+        cand = rep.get("candidate_solution")
+        if not isinstance(cand, dict) or not str(cand.get("code", "")).strip() \
+                or not str(cand.get("name", "")).strip():
+            return {"error": "报告无有效方案草稿（缺 code/name）"}
+        code = str(cand["code"]).strip()
+        if not re.match(r"^[A-Z][A-Z0-9_]{3,63}$", code):
+            return {"error": f"告警码格式非法：{code}"}
+        sols = solmod.load_solutions(app_ctx.cfg.workspace)
+        if solmod.get_solution(sols, code):
+            return {"error": f"方案 {code} 已存在，勿重复沉淀"}
+        tools = toolkb.load_tools(app_ctx.cfg.workspace)
+        missing = [a.get("tool_id") for a in (cand.get("actions") or [])
+                   if isinstance(a, dict) and a.get("tool_id")
+                   and toolkb.get_tool(tools, a["tool_id"]) is None]
+        if missing:
+            return {"error": f"动作引用工具未沉淀：{('、'.join(missing))}（先在 /tools 沉淀后再试）"}
+        s = dict(cand)
+        s["enabled"] = False
+        s["updated_at"] = now()
+        sols.append(s)
+        solmod.save_solutions(app_ctx.cfg.workspace, sols)
+        _reload()
+        db.audit("auth", "solution_draft_added", code,
+                 f"msg={mid} 门禁默认关闭", m["run_id"])
+        return {"ok": True, "code": code}
 
     @app.post("/api/solutions/edit/{code}")
     async def api_solution_edit(code: str, request: Request):

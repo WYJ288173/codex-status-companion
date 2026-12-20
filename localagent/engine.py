@@ -101,7 +101,9 @@ c. 回查不到明细时 conclusion 标注"标题报警，明细未查到"，只
 "evidence": [{{"action": str（排查动作，如 flyeye-log-query skill 查询 eagleEyeId=xxx）, "finding": str（关键发现/日志摘录，详细完整，含关键数值与原文摘录）, "source_type": str（code|yuque|report|log|monitor_raw，证据来源类型）, "source_ref": str（可回溯引用：代码 文件路径:行号 / 语雀链接 / 历史报告 run-xxx / 日志时间戳+应用名 / 报警原文）, "strength": str（A|B，可回溯到具体代码行/语雀文档/历史报告为A，仅描述性记录为B）}}],
 "anomalies": [{{"severity": "P1|P2|P3", "summary": str（≤30字精炼概括）}}],
 "suggestions": [{{"app": str（责任方：域内写应用名如 change-flight-tp；外部域写域/团队名如 行业平台/供应商渠道）, "feature": str（≤15字，问题点或修复点）, "action_type": "notify_external|tech_requirement", "action": str（一句话解决方向≤40字）, "params": {{}}}}],
+"candidate_solution": {{"code": str（告警码，大写下划线）, "name": str（方案名，≤20字）, "diagnose": [str（诊断特征）], "steps": [str（处理步骤）], "actions": [{{"type": "ateye_write|dingtalk_reply", "name": str, "write_entry_id": str（授权条目 id，仅写类）, "app": str, "feature": str, "params": [str]}}]}}（执行类且上下文无【沉淀解决方案】指令即未命中方案时输出；命中方案或咨询类省略该节点）,
 "skills_used": [str（本次取证实际使用的 skill 名列表，如 flyeye-log-query、sunfire-cli；未使用任何 skill 时输出 []）]}}
+方案草稿规范（强制）：candidate_solution 只是知识草稿，入库默认 enabled=false 不触发任何执行；动作 type 只允许 ateye_write/dingtalk_reply，写类须给 write_entry_id（须为授权清单真实条目）；禁止在草稿里发明 tool_id（工具未沉淀时省略该字段）。
 建议动作规范（强制）：建议动作只基于确定性结论给出解决方向，只给方向、不复述证据，每条 action ≤40 字，params 恒为空对象，禁止把日志摘录/错误详情/冗长描述塞进建议。
 - 根因在外部域（行业平台、供应商渠道、其他团队系统）→ action_type=notify_external，app 写外部域/团队名；action 必须说清外部域的问题是什么——"不应返回失败"还是"返回数据缺失"，格式如"通知XX域排查XXX返回失败/数据缺失原因"；不替外部域做决策，禁止给外部域具体修复方案。
 - 根因在本域（改签域代码缺陷/配置缺失）→ action_type=tech_requirement，app 写本域应用名；action 必须说清是"兼容性缺陷"还是"逻辑漏洞"，并给针对性修复方向（类/模块级），格式如"提技术需求修复：升级XX jar消除XX错误"。
@@ -125,7 +127,7 @@ def _mock_analyze(ctx_text, source):
     if "金额不一致" in ctx_text or "REFUND_FEE_MISMATCH" in ctx_text:
         m = re.search(r"订单[号:]?\s*(\d{10,20})", ctx_text)
         order = m.group(1) if m else "91234567890"
-        return {
+        out = {
             "normal": False,
             "summary": "发现退票费金额不一致异常",
             "conclusion": "订单退票费与规则计算值不一致，差异 45 元，疑似回填错误，需订正。",
@@ -136,6 +138,16 @@ def _mock_analyze(ctx_text, source):
                              "action_type": "data_correction",
                              "params": {"orderId": order, "correctFee": "155.00"}}],
         }
+        if "【沉淀解决方案" not in ctx_text:  # 未命中方案（设计 §4.3 P5）
+            out["candidate_solution"] = {
+                "code": "REFUND_FEE_MISMATCH", "name": "退票费金额不一致订正",
+                "diagnose": ["场景：订单实退金额与规则计算值不一致，差异需核对规则引擎回填"],
+                "steps": ["取证确认差异金额与规则应退值", "订正订单退票费金额", "订正后复核并回复结论"],
+                "actions": [{"type": "ateye_write", "name": "退票费金额订正",
+                             "write_entry_id": "flyrp-write-fix-fee", "app": "flyrp",
+                             "feature": "退票费金额不一致订正",
+                             "params": ["orderId", "correctFee"]}]}
+        return out
     if "TRP_INTER_MODIFY_STATUS_ADUIT" in ctx_text or '"kind": "audit_broadcast"' in ctx_text:
         return {
             "normal": False,

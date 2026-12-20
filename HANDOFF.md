@@ -694,3 +694,58 @@
   入库 + 审计 + tool_id 存在性校验。
 - 待真实验证：真实引擎 run 的执行链卡片渲染（真实 suggestions params 质量
   与来源分布）；BCP 审计播报真实消息的 L1 重解析命中率。
+
+## 批次六（V27）：P5 方案草稿沉淀闭环（Phase 2 收官）
+
+### 交付内容（设计 §4.3）
+未命中方案 → 引擎产出 candidate_solution 草稿 → 详情页预览 → 一键入库
+（enabled=false 门禁默认关）→ 同码告警下次 L1 命中。草稿只是知识，
+不触发任何执行。
+
+### 关键实现
+1. 【engine.py】PROMPT_TEMPLATE 输出契约增 candidate_solution 节点
+   （code/name/diagnose/steps/actions，执行类且上下文无【沉淀解决方案】
+   指令即未命中方案时输出；命中方案或咨询类省略）+ 方案草稿规范
+   （强制）：入库默认 enabled=false 不触发执行；动作 type 只允许
+   ateye_write/dingtalk_reply，写类须给授权清单真实条目 write_entry_id；
+   禁止发明 tool_id（工具未沉淀时省略该字段）。
+   _mock_analyze REFUND_FEE_MISMATCH 分支同规则产出草稿（无【沉淀解决方案】
+   指令时），命中方案上下文抑制。
+2. 【reports.py】报告 JSON 侧车增 candidate_solution（供详情页预览与
+   沉淀 API 读源）。
+3. 【webapp.py】/inbox/detail L1 未命中段：报告侧车有草稿 → 可折叠
+   YAML 预览（强制 enabled: false 展示门禁关）+「沉淀为方案」按钮
+   （confirm 后 POST）；无草稿 → 「引擎未产出方案草稿」说明；命中方案
+   不出现按钮。新端点 POST /api/inbox/solution_draft：服务端取数
+   （客户端只传 msg_id，防粘贴篡改）→ 侧车 candidate_solution 校验
+   （code/name 必填、code 大写下划线格式）→ 重复 code 拒绝 →
+   动作 tool_id 未在工具 KB 沉淀一律拒绝（防幻觉，提示先 /tools 沉淀；
+   无 tool_id 的 write_entry_id-only 动作放行）→ 入库 enabled=False +
+   updated_at → _reload + audit("auth","solution_draft_added",code,msg)。
+4. 【inbox.py】零改动（chain_of/report 读链路批次五已就绪）。
+
+### 设计落点核验
+- 草稿入库不触发执行：入库强制 enabled=false，写门禁须人工在 /solutions
+  开启；执行链终检仍走 auth_list（草稿动作未配 tool_id 时不参与 L2 解析）。
+- 防幻觉双闸：prompt 规范禁发明 tool_id（产出侧）+ 入库 tool_id 存在性
+  校验（沉淀侧）。
+- 沉淀闭环：同码告警下次 chain_of L1 直接命中（enabled=false 仍命中
+  方案卡片、标注门禁关）；引擎上下文含【沉淀解决方案】指令后不再产出
+  草稿（抑制重复沉淀）。
+
+## 测试与验证（批次六）
+- tests/test_v27_draft.py（25 项）：prompt 契约（节点+草稿规范）、
+  mock 草稿产出/命中抑制/动作无 tool_id、E2E 未命中 run → 侧车
+  candidate_solution → 详情页预览（enabled: false）+ 按钮 → API 入库
+  （方案库新增门禁关 + 审计 + 闭环 L1 命中 + 详情页转命中态无按钮）、
+  重复拒绝、同码新消息引擎不再产草稿（抑制闭环）、tool_id 幻觉拒绝
+  （ghost 侧车 fixture）、消息不存在/无 run 拒绝、命中方案消息无按钮。
+- 全量回归 v1-v27（28 个测试文件）全部 exit 0。
+
+## 遗留与下一步（批次六）
+- 待真实验证：真实引擎 run 的 candidate_solution 质量（code 命名规范、
+  write_entry_id 是否真实条目、草稿预览可读性）；真实 BCP 未命中消息的
+  沉淀操作走查。
+- Phase 3（后续）：收件箱动作区迁移（确认回复/授权执行/忽略/登记需求/
+  沉淀方案统一到 /inbox）→ 旧页重定向（/replies→/inbox?state=reply 等）→
+  导航收敛「消息中枢」单项。
