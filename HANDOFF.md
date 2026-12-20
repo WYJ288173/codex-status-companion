@@ -449,3 +449,52 @@
   mock 链接，非真实建单）。
 - [ ] **批次二 私聊采集与分析**：真实私聊关键词命中 → 分析结论 → 收件箱草稿 →
   授权回复全链路（部分已在日常使用中验证，剩授权回复发送链路）。
+
+# 交接存档追加（2026-12-20 · 统一消息中枢 Phase 1 批次一：D1 采集归一）
+
+## 背景
+- 用户确认设计决策：Q1 旧页收敛采方案 A（重定向）；Q2 预判/AI 理解冲突以 AI 理解层
+  为准 + 执行判定精确性原则（execute 需明确动作诉求且 confidence ≥ 0.8，低于阈值按
+  consult 保守，宁可只回答不执行；执行类场景少但确定）。
+- 设计文档：`/Users/huayang/developer/LocalAgent工作区/设计方案-统一消息中枢与工具知识库.html`
+  （11 节全定稿，Q1-Q4 全部已采纳）。实施分三批：批次一 D1 采集归一、批次二 D3 意图
+  分类、批次三 D6 收件箱读视图。
+
+## 已交付（v22 26 项 + 全量回归 v1-v21 全绿）
+1. 【dingtalk.collect_of】D1 统一采集判定函数：groups.yaml 为采集唯一事实源，
+   返回 alert/at_me/both/off（未配置、停用、非法 mode 一律 off）。
+2. 【poll_once list-mentions 采集过滤】未配置/停用群的 @我消息不再派发进 pipeline，
+   落 msg_dropped_not_configured 审计（拒因与「读授权收紧」的 unauthorized 区分）；
+   配置群（at_me/both/alert）@我照旧派发——alert 群 @我走报警规则匹配为现状语义，
+   保持零回归。
+3. 【pipeline @我拒因细分】elif at_me 的 entry-None 分支：群 mode 不含 at_me →
+   not_configured（语义准确的「未配置@我采集」）；配置了 at_me/both 但读授权被
+   auth_list 直改收紧 → 保持 unauthorized（兜底防 configsync 脱同步）。
+4. 【私聊联系人过滤】agent.yaml dingtalk 段可选 private_whitelist/private_blocklist；
+   静默跳过不落库（被过滤消息无 msg_id 去重锚点，审计会在 30 分钟重叠窗口重复刷屏）。
+5. 【/groups 页】模式列语义化（alert=报警全量采集 / at_me=仅采集@我消息 /
+   both=两者）+ collect_desc 展示 + 停用/非法 mode 标注「实际不采集」；监听范围卡
+   增私聊采集状态行（跳 /private 开关）。
+6. 【测试修复】v20 存量时间依赖 bug：alert fixture 时间固定 2026-12-20 10:03 而
+   /alerts 默认窗口 2h，随日期推移必然失败——改为相对 now 生成（git stash 验证与
+   本批次改动无关）。
+
+## 测试与验证
+- tests/test_v22_collection_unify.py（26 项）：collect_of 判定矩阵、poll_once
+  list-mentions 按群采集过滤（未配置/停用拒因聚合计数）、群全量 list 仅对
+  alert/both 拉取、落地消息带 at_me 标记、pipeline 拒因三分（not_configured /
+  unauthorized / unrecognized 现状）、at_me 群 @我直连走分析现状保持（run 回写）、
+  私聊 whitelist/blocklist、/groups 页语义化展示。
+- 全量回归 v1-v22 全绿。
+
+## 遗留与下一步
+- 批次二（D3 意图分类）：路由预判层粗标签 + 结论 JSON intent 节点（execute 需
+  confidence ≥ 0.8，Q2 精确性原则）+ messages intent 落库 + skill_policy domain
+  选取增强。
+- 批次三（D6 收件箱读视图）：统一状态推导器 + /inbox 页。
+- 真实验证：mode=at_me 新群接入（现 groups.yaml 的「底座机器人」为 at_me 但停用）、
+  private_whitelist/blocklist 实际生效。
+
+# 待真实验证事项（批次一追加）
+- [ ] **D1 采集过滤生产生效**（2026-12-20 记录）：真实未配置群 @我消息被拒且审计
+  拒因为 msg_dropped_not_configured；启用一个 mode=at_me 真实群验证 @我采集直连。

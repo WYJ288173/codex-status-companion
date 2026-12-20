@@ -12,6 +12,17 @@ from .db import now
 
 CST = timezone(timedelta(hours=8))
 
+VALID_MODES = ("alert", "at_me", "both")
+
+
+def collect_of(groups_cfg, group_name):
+    """D1 统一采集判定（设计 §2.1）：groups.yaml 为采集唯一事实源。
+    返回 alert / at_me / both / off——未配置、停用或非法 mode 一律 off。"""
+    for g in groups_cfg or []:
+        if g.get("name") == group_name and g.get("enabled", True):
+            return g.get("mode") if g.get("mode") in VALID_MODES else "off"
+    return "off"
+
 
 def _iso(dt):
     return dt.astimezone(CST).isoformat(timespec="seconds")
@@ -125,6 +136,12 @@ class DwsDingTalk:
                                 "--limit", "50"])
         for conv in (data.get("result", {}).get("conversationMessagesList") or []):
             title = conv.get("title") or "unknown"
+            # D1 采集归一：未配置采集（含停用/非法 mode）的群 @我 不落地不进分析，
+            # 拒因 not_configured 与「配置了但读授权收紧」的 unauthorized 区分
+            if collect_of(self.cfg.groups, title) == "off":
+                for m in conv.get("messages") or []:
+                    self.db.audit("dingtalk", "msg_dropped_not_configured", title)
+                continue
             for m in conv.get("messages") or []:
                 if await self._dispatch(title, m, at_me=True):
                     hits += 1
@@ -160,6 +177,8 @@ class DwsDingTalk:
             return 0
         group_conv_ids = {g.get("id") for g in self.groups.values() if g.get("id")}
         self_name = self.cfg.dingtalk.get("owner_name", "")
+        whitelist = self.cfg.dingtalk.get("private_whitelist") or []
+        blocklist = self.cfg.dingtalk.get("private_blocklist") or []
         for conv in (data.get("result", {}).get("conversationMessagesList") or []):
             conv_id = conv.get("openConversationId") or conv.get("conversationId") or ""
             if conv_id and conv_id in group_conv_ids:
@@ -168,6 +187,12 @@ class DwsDingTalk:
                 sender = m.get("sender") or ""
                 if self_name and sender == self_name:
                     continue  # 自己发的消息不采集
+                # D1 私聊联系人过滤（可选）：blocklist 精确排除，whitelist 存在时仅采白名单；
+                # 静默跳过不落库——被过滤消息无 msg_id 去重锚点，审计会在重叠窗口重复刷屏
+                if blocklist and sender in blocklist:
+                    continue
+                if whitelist and sender not in whitelist:
+                    continue
                 if not (m.get("senderOpenDingTalkId") or m.get("senderId")):
                     continue  # 无发送者 ID 无法作为回复目标
                 msg = {"msg_id": m.get("openMessageId") or m.get("messageId") or "",

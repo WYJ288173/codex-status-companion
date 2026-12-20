@@ -94,15 +94,21 @@ async def main():
                 "anomalies": [{"severity": "P2", "summary": "验价 NPE 5 次"}],
                 "suggestions": [], "skills_used": ["flyeye-log-query"]}
     open(os.path.join(ws, rep_rel[:-3] + ".json"), "w").write(json.dumps(rep_json, ensure_ascii=False))
+    # /alerts 默认窗口为最近 2 小时：fixture 时间相对 now 生成，避免随日期推移失效
+    from datetime import datetime as _dt, timedelta as _td
+    from localagent.dingtalk import CST as _CST
+    _t = _dt.now(_CST) - _td(minutes=3)
     db.insert("runs", run_id=run_id, task_id="dingtalk-read-monitor-msg",
               trigger_type="dingtalk", source="改签底座质量监控", status="success",
-              engine="mock-qoder", engine_version="1.0", started_at="2026-12-20 10:00:00",
-              finished_at="2026-12-20 10:02:00", report_path=rep_rel, error_msg=None,
+              engine="mock-qoder", engine_version="1.0",
+              started_at=_t.strftime("%Y-%m-%d %H:%M:%S"),
+              finished_at=(_t + _td(minutes=2)).strftime("%Y-%m-%d %H:%M:%S"),
+              report_path=rep_rel, error_msg=None,
               source_text="订单9985903660001 验价失败报警")
     db.insert("alerts", alert_id="al-v20-1", run_id=run_id, source_group="改签底座质量监控",
               severity="P2", summary="订单 9985903660001 验价失败", detail="",
-              status="pending", created_at="2026-12-20 10:03:00", acked_at=None,
-              ignore_until=None, reopen_at=None)
+              status="pending", created_at=_t.strftime("%Y-%m-%d %H:%M:%S"),
+              acked_at=None, ignore_until=None, reopen_at=None)
 
     # ---------- 2. prompt 与契约提取 ----------
     prompt = srun.compose_task_prompt("aone-requirement-create", "在 Aone 创建需求工作项",

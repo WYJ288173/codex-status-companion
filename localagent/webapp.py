@@ -2263,6 +2263,9 @@ alert(j.detail||'已提交');location.reload()}catch(e){alert('提交失败：'+
         from . import configsync
         from .correlate import FAMILIES
         gs = configsync.load_groups(app_ctx.cfg.workspace)
+        MODE_DESC = {"alert": "报警全量采集（@我 走报警规则匹配）",
+                     "at_me": "仅采集@我消息（轻量接入）",
+                     "both": "报警全量 + @我 都采集"}
         rows = ""
         for i, g in enumerate(gs):
             types = g.get("auto_reply_types") or []
@@ -2276,7 +2279,15 @@ alert(j.detail||'已提交');location.reload()}catch(e){alert('提交失败：'+
                           f"<button class='gray' onclick=\"gtoggleEdit({i})\">设置</button>"
                           f"<div id='types_{i}' style='display:none;margin-top:6px'>"
                           f"{boxes}<br><button class='gray' onclick=\"gsaveTypes({i})\">保存</button></div>")
-            rows += (f"<tr><td>{g.get('name')}</td><td>{g.get('mode')}</td>"
+            m = g.get("mode")
+            mode_cell = (f"{m}<br><span style='font-size:11px;color:#9fb3c0'>"
+                         f"{MODE_DESC.get(m, '未配置采集')}</span>")
+            if g.get("collect_desc"):
+                mode_cell += (f"<br><span style='font-size:11px;color:#9fb3c0'>"
+                              f"{g['collect_desc']}</span>")
+            if not g.get("enabled", True) or m not in ("alert", "at_me", "both"):
+                mode_cell += "<br><span style='font-size:11px;color:#e8a87c'>实际不采集</span>"
+            rows += (f"<tr><td>{g.get('name')}</td><td style='font-size:12px'>{mode_cell}</td>"
                      f"<td>{g.get('id') or '-'}</td><td>{'启用' if g.get('enabled', True) else '停用'}</td>"
                      f"<td style='font-size:12px'>{types_cell}</td>"
                      f"<td><button class='gray' onclick=\"gact('toggle',{i})\">启停</button> "
@@ -2303,6 +2314,9 @@ if(!r.ok)throw new Error('HTTP '+r.status);const j=await r.json();if(j.error)thr
         overrides = "、".join(f"{g['name']}={g['process_mode']}"
                              for g in app_ctx.cfg.groups if g.get("process_mode"))
         body += ("<div class='card'><h2>监听范围</h2>"
+                 f"<span style='color:#9fb3c0;font-size:12px'>私聊采集："
+                 f"{'开启（默认）' if app_ctx.cfg.dingtalk.get('private_collect', True) else '已关闭'}"
+                 "　<a href='/private' style='color:#6db3f2'>去 /private 开关</a></span><br>"
                  f"<span class='{'warn' if not listen_all else 'ok'}'>"
                  f"{'仅处理@我的消息（非@我不处理、不展示）' if not listen_all else '监听处理所有告警消息'}</span>"
                  + "　<button class='gray' onclick=\"fetch('/api/settings/listen_all_toggle',"

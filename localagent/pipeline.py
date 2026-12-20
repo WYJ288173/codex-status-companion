@@ -188,9 +188,14 @@ class Pipeline:
         elif msg["at_me"]:
             entry = authlist.find_read_entry(entries, msg["group"], True)
             if entry is None:
-                # 未授权群：不落地、不记录内容，仅聚合计数
-                db.audit("dingtalk", "msg_dropped_unauthorized", msg["group"])
-                return {"handled": False, "reason": "no_read_entry"}
+                # D1 拒因细分：群未配置@我采集（groups.yaml mode 不含 at_me）报
+                # not_configured；配置了但读授权被收紧（auth_list 直改脱同步）报 unauthorized
+                from .dingtalk import collect_of
+                if collect_of(self.cfg.groups, msg["group"]) in ("at_me", "both"):
+                    db.audit("dingtalk", "msg_dropped_unauthorized", msg["group"])
+                    return {"handled": False, "reason": "no_read_entry"}
+                db.audit("dingtalk", "msg_dropped_not_configured", msg["group"])
+                return {"handled": False, "reason": "not_configured"}
             if not any(k in msg["text"] for k in
                        ("分析", "报警", "审计", "订单", "traceId", "异常", "订正", "退票", "改签", "审查", "工单")):
                 self.ding.reply(msg["group"],
