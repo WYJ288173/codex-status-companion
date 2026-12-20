@@ -31,7 +31,7 @@ input,select{background:#0f1417;color:#e6edf3;border:1px solid #22303a;border-ra
 </style></head><body><header>
 <b style="color:#00c16a">●</b> <b>LocalAgent 管理页面</b>
 <a href="/">状态</a><a href="/history">历史记录</a><a href="/alerts">报警中心 {badge}</a>
-<a href="/replies">待回复工作台</a>
+<a href="/replies">待回复工作台</a><a href="/skills">Skill 名单</a>
 <a href="/reports">报告</a><a href="/authlist">授权清单</a><a href="/solutions">方案库</a><a href="/groups">钉群配置</a><a href="/audit">审计日志</a><a href="/storage">存储管理</a>
 </header><main>{body}</main><script>
 async function ignoreAll(kind,button,count){
@@ -47,6 +47,49 @@ if(j.error)throw new Error(j.error);alert('已忽略 '+j.count+' 条'+label);loc
 TEST_FILTER = "(r.trigger_type IS NULL OR r.trigger_type != 'simulate')"
 
 from .correlate import alert_time_of  # noqa: E402  预警时间解析（优先正文字段）
+
+
+def _pager(path, params, total, per, page_n, page_field="page_n", per_field="per",
+           per_choices=(20, 50, 100)):
+    """统一分页组件（PRD V5 #3）：页码条 + 跳页 + 每页条数，筛选参数完整透传。
+    服务端渲染零 JS 依赖；单页时也常驻显示「共 N 条 · 第 1/1 页」。"""
+    import urllib.parse as _u
+    pages = max(1, (total + per - 1) // per)
+    page_n = max(1, min(page_n, pages))
+
+    def qs(extra):
+        d = dict(params, **extra)
+        return _u.urlencode({k: v for k, v in d.items() if v not in ("", None)})
+
+    def link(pn, label):
+        return f"<a style='color:#7ee7b0' href='{path}?{qs({page_field: pn})}'>{label}</a>"
+
+    nav = [f"<span style='color:#9fb3c0;font-size:12px'>共 {total} 条 · 第 {page_n}/{pages} 页</span>"]
+    if pages > 1:
+        seq, items = [], sorted({w for w in (1, pages, page_n - 1, page_n, page_n + 1) if 1 <= w <= pages})
+        for w in items:
+            if seq and (w == "…" or (isinstance(seq[-1], int) and w - seq[-1] > 1)):
+                seq.append("…")
+            seq.append(w)
+        if page_n > 1:
+            nav.append(link(1, "«首页") + " " + link(page_n - 1, "‹上一页"))
+        for w in seq:
+            nav.append("<span style='color:#9fb3c0'>…</span>" if w == "…"
+                       else (f"<b style='color:#e6edf3'>[{w}]</b>" if w == page_n else link(w, str(w))))
+        if page_n < pages:
+            nav.append(link(page_n + 1, "下一页›") + " " + link(pages, "末页»"))
+        hidden = "".join(f"<input type='hidden' name='{k}' value='{v}'>" for k, v in params.items()
+                         if k != page_field and v not in ("", None))
+        nav.append(f"<form method='get' action='{path}' style='display:inline'>{hidden}"
+                   f"<input name='{page_field}' type='number' min='1' max='{pages}' "
+                   f"style='width:52px' placeholder='{page_n}'>"
+                   "<button class='gray' style='font-size:11px;padding:2px 6px'>跳页</button></form>")
+    per_html = " ".join(
+        (f"<b style='color:#e6edf3'>{p}</b>" if p == per else
+         f"<a style='color:#7ee7b0' href='{path}?{qs({per_field: p, page_field: 1})}'>{p}</a>")
+        for p in per_choices)
+    nav.append(f"<span style='color:#9fb3c0;font-size:12px'>每页 {per_html}</span>")
+    return "<p style='font-size:12px'>" + "　".join(n for n in nav if n) + "</p>"
 
 
 def build_app(app_ctx):
@@ -169,10 +212,11 @@ await fetch('/api/settings/engine_fallback_toggle',{{method:'POST'}}).then(()=>l
 
     @app.get("/history", response_class=HTMLResponse)
     def history(days: int = 1, trigger: str = "", status_f: str = "", source: str = "",
-                show_test: int = 0, page_n: int = 1):
+                show_test: int = 0, page_n: int = 1, per: int = 50):
         from datetime import datetime, timedelta
         from .dingtalk import CST
         days = min(days, 30)
+        per = per if per in (20, 50, 100) else 50
         cutoff = (datetime.now(CST) - timedelta(days=days)).isoformat(timespec="seconds")
         sql = ("SELECT r.* FROM runs r LEFT JOIN messages m ON r.run_id=m.run_id "
                f"WHERE r.started_at >= ? AND ({TEST_FILTER} OR ?)")
@@ -184,14 +228,13 @@ await fetch('/api/settings/engine_fallback_toggle',{{method:'POST'}}).then(()=>l
         if source:
             sql += " AND r.source LIKE ?"; args.append(f"%{source}%")
         total = db.one(f"SELECT COUNT(*) c FROM ({sql})", *args)["c"]
-        per = 50
         pages = max(1, (total + per - 1) // per)
         page_n = max(1, min(page_n, pages))
         rows = db.q(sql + f" ORDER BY r.started_at DESC LIMIT {per} OFFSET {(page_n-1)*per}", *args)
         opts = lambda cur, vals: "".join(
             f"<option value='{v}'{' selected' if v == cur else ''}>{v or '全部'}</option>" for v in vals)
         qs = f"days={days}&trigger={trigger}&status_f={status_f}&source={source}&show_test={show_test}"
-        body = f"<div class='card'><h2>历史工作记录（最近 {days} 天，共 {total} 条，第 {page_n}/{pages} 页）</h2>"
+        body = f"<div class='card'><h2>历史工作记录（最近 {days} 天）</h2>"
         body += "<p>" + " ".join(
             f"<a style='color:#7ee7b0' href='/history?days={d}'>{d}天</a>" for d in (1, 7, 30)) \
             + f" <a style='color:#38bdf8' href='/history.csv?{qs}'>导出 CSV</a></p>"
@@ -222,14 +265,9 @@ await fetch('/api/settings/engine_fallback_toggle',{{method:'POST'}}).then(()=>l
                      f"<td>{r['engine'] or '-'}</td><td>{r['started_at']}</td>"
                      f"<td>{r['report_path'] or '-'}</td><td>{op}</td></tr>")
         body += "</table>"
-        if pages > 1:
-            nav = []
-            if page_n > 1:
-                nav.append(f"<a style='color:#7ee7b0' href='/history?{qs}&page_n={page_n-1}'>上一页</a>")
-            nav.append(f"第 {page_n}/{pages} 页")
-            if page_n < pages:
-                nav.append(f"<a style='color:#7ee7b0' href='/history?{qs}&page_n={page_n+1}'>下一页</a>")
-            body += "<p>" + " ".join(nav) + "</p>"
+        body += _pager("/history", {"days": days, "trigger": trigger, "status_f": status_f,
+                                    "source": source, "show_test": show_test},
+                       total, per, page_n)
         return page(body + "</div>")
 
     @app.get("/history.csv")
@@ -268,15 +306,30 @@ await fetch('/api/settings/engine_fallback_toggle',{{method:'POST'}}).then(()=>l
         msgs = db.q("SELECT * FROM messages WHERE run_id=?", run_id)
         auth = db.q("SELECT * FROM auth_exec WHERE run_id=?", run_id)
         audits = db.q("SELECT * FROM audit_logs WHERE run_id=? ORDER BY log_id", run_id)
+        skills_html = ""
+        if r and r.get("report_path"):
+            jp = os.path.join(cfg.workspace, r["report_path"][:-3] + ".json")
+            try:
+                j = json.load(open(jp))
+                su = j.get("skills_used") or []
+                if su:
+                    chips = "".join(
+                        f"<code style='color:#7ee7b0;background:#0f1417;border:1px solid #22303a;"
+                        f"border-radius:4px;padding:1px 5px;font-size:11px;margin-right:4px'>{s}</code>"
+                        for s in su)
+                    skills_html = f"<div class='card'><h2>本次分析使用的 Skill</h2><p>{chips}</p></div>"
+            except Exception:
+                pass
         body = f"""<div class="card"><h2>{run_id}</h2><pre>{json.dumps(dict(r), ensure_ascii=False, indent=1)}</pre></div>
         <div class="card"><h2>触发消息</h2><pre>{json.dumps([dict(m) for m in msgs], ensure_ascii=False, indent=1)}</pre></div>
+        {skills_html}
         <div class="card"><h2>授权判定</h2><pre>{json.dumps([dict(a) for a in auth], ensure_ascii=False, indent=1)}</pre></div>
         <div class="card"><h2>执行链路（审计）</h2><pre>{chr(10).join(f"{a['ts']} [{a['category']}] {a['action']} {a['target']} {a['detail'][:120]}" for a in audits)}</pre></div>"""
         return page(body)
 
     @app.get("/alerts", response_class=HTMLResponse)
     def alerts(show_test: int = 0, range: str = "2h", sev: str = "", kw: str = "",
-               f_group: str = "", f_rule: str = "", msg_page: int = 1):
+               f_group: str = "", f_rule: str = "", msg_page: int = 1, msg_per: int = 20):
         from datetime import datetime, timedelta
         from .dingtalk import CST
         if range not in ("2h", "today", "yesterday", "3d"):
@@ -509,7 +562,8 @@ alert(j.ok?('门禁已：'+(j.enabled?'开启':'关闭')):(j.error||'失败'));l
 
         rows_win = [r for r in db.q(msg_sql, *msg_args) if _eff_time(r) >= cutoff_cmp]
         rows_win.sort(key=_eff_time, reverse=True)
-        PAGE_SZ = 20
+        msg_per = msg_per if msg_per in (10, 20, 50) else 20
+        PAGE_SZ = msg_per
         total_msg = len(rows_win)
         msg_pages = max(1, (total_msg + PAGE_SZ - 1) // PAGE_SZ)
         msg_page = max(1, min(msg_page, msg_pages))
@@ -633,13 +687,10 @@ alert(j.ok?('门禁已：'+(j.enabled?'开启':'关闭')):(j.error||'失败'));l
             f"<a style='color:{'#00c16a' if v == range else '#7ee7b0'}' "
             f"href='/alerts?range={v}&{base_qs}'>{label}</a>"
             for v, label in (("2h", "近2小时"), ("today", "今天"), ("yesterday", "昨天"), ("3d", "近3天")))
-        nav = []
-        msg_qs = f"range={range}&{base_qs}"
-        if msg_page > 1:
-            nav.append(f"<a style='color:#7ee7b0' href='/alerts?{msg_qs}&msg_page={msg_page-1}'>上一页</a>")
-        nav.append(f"<span style='color:#9fb3c0'>第 {msg_page}/{msg_pages} 页</span>")
-        if msg_page < msg_pages:
-            nav.append(f"<a style='color:#7ee7b0' href='/alerts?{msg_qs}&msg_page={msg_page+1}'>下一页</a>")
+        nav = _pager("/alerts", {"range": range, "f_group": f_group, "f_rule": f_rule,
+                                 "sev": sev, "kw": kw, "show_test": show_test},
+                     total_msg, PAGE_SZ, msg_page, page_field="msg_page", per_field="msg_per",
+                     per_choices=(10, 20, 50))
         # 孤儿 pending_reply（窗口内无对应消息）：渲染为消息清单顶部的紧凑卡片，不再底部单独罗列
         win_run_ids = {r["run_id"] for r in db.q(
             "SELECT run_id FROM messages WHERE received_at >= ? AND run_id IS NOT NULL", cutoff)}
@@ -681,11 +732,11 @@ alert(j.ok?('门禁已：'+(j.enabled?'开启':'关闭')):(j.error||'失败'));l
                  "<table><tr><th></th><th>级别</th><th>摘要</th><th>来源</th><th>预警时间</th><th>采集时间</th><th>报告</th><th>状态</th><th>操作</th></tr>"
                  + (pend or "<tr><td colspan=9>无</td></tr>") + "</table></div>")
         body += ("<div class='card'><h2>钉群消息清单"
-                 f"（{range_label}共 {total_msg} 条，每页 {PAGE_SZ} 条）</h2>"
+                 f"（{range_label}）</h2>"
                  f"<p style='font-size:12px'>{range_links}</p>"
                  + (orphan_html or "")
                  + (msg_out or "<p style='color:#9fb3c0'>无消息</p>")
-                 + "<p style='font-size:12px'>" + "　".join(nav) + "</p></div>")
+                 + nav + "</div>")
         th = "<tr><th>级别</th><th>摘要</th><th>来源</th><th>预警时间</th><th>采集时间</th><th>报告</th><th>状态</th><th>操作</th></tr>"
         has_filter = bool(sev or kw or f_group or f_rule)
         hist = ""
@@ -1041,14 +1092,16 @@ window.addEventListener('load',watchExecuting)
         return {"ok": True}
 
     @app.get("/replies", response_class=HTMLResponse)
-    def replies_workbench():
+    def replies_workbench(page_n: int = 1, per: int = 20):
         """待回复工作台：统一展示钉群/@我/私聊/审计播报/高风险拦截的待确认回复草稿。"""
         from . import render as rdr
         pending_total = db.one("SELECT COUNT(*) c FROM auth_exec WHERE exec_result='pending_reply'")["c"]
+        per = per if per in (20, 50, 100) else 20
         rows = db.q("SELECT ae.id, ae.run_id, ae.ts, ae.reject_reason, ae.payload, "
                     "r.source_text AS run_text, r.report_path, r.trigger_type "
                     "FROM auth_exec ae LEFT JOIN runs r ON ae.run_id=r.run_id "
-                    "WHERE ae.exec_result='pending_reply' ORDER BY ae.id DESC LIMIT 200")
+                    f"WHERE ae.exec_result='pending_reply' ORDER BY ae.id DESC LIMIT {per} "
+                    f"OFFSET {(max(1, page_n) - 1) * per}")
         cards = ""
         for h in rows:
             h = dict(h)
@@ -1124,11 +1177,56 @@ alert(j.result||j.error||'已发起');location.reload()}catch(e){alert('操作�
         body = (f"<h2>待回复工作台（{pending_total} 条待确认）</h2>"
                 f"<p><button class='red' {'disabled' if not pending_total else ''} "
                 f"onclick=\"ignoreAll('replies',this,{pending_total})\">忽略全部待回复（{pending_total}）</button> "
-                f"<span style='color:#9fb3c0;font-size:12px'>清除全部待回复，保留草稿记录；当前展示最近 {len(rows)} 条。</span></p>"
+                f"<span style='color:#9fb3c0;font-size:12px'>清除全部待回复，保留草稿记录。</span></p>"
                 f"<p style='color:#9fb3c0;font-size:12px'>统一展示钉群报警 / @我答疑 / 私聊咨询 / "
                 f"审计播报 / 高风险拦截产生的待确认回复草稿；可编辑后发送，发送失败会保留可重试。</p>"
+                + _pager("/replies", {}, pending_total, per, page_n)
                 + (cards or "<p style='color:#9fb3c0'>当前没有待确认的回复。</p>") + js)
         return page(body)
+
+    @app.get("/skills", response_class=HTMLResponse)
+    def skills_page():
+        """本机 Skill 名单（PRD V5 #4）：枚举 ~/.qoder/skills 及场景、风险分级、接入状态。"""
+        from . import skillregistry as sreg
+        from .render import esc as _e
+        data = sreg.policy_summary(cfg, db)
+        # 分析链路实际引用的 skill（engine.PROMPT_TEMPLATE 指名：P1 记忆 / P2 取证优先）
+        referenced = {"memory", "flyeye-log-query", "sunfire-cli", "flight-order-data-query"}
+        warn = data.get("skill_warnings")
+        parts = []
+        if warn:
+            parts.append(f"<div class='card'><p class='warn'>⚠ 引擎侧 {warn} 个 skill 配置告警"
+                         "（部分 skill 未注册，取证能力被削弱）</p></div>")
+        head = (f"<h2>本机 Skill 名单（共 {data['total']} 个 · 来源 ~/.qoder/skills）</h2>"
+                "<p style='font-size:12px;color:#9fb3c0'>风险策略 config/skill_policy.yaml："
+                f"已登记 {data['policy_registered']} 个；<b>未登记一律按 write 处理（默认拒绝自动调用）</b>。"
+                " read = 只读取证；write = 外部副作用，调用前必须 auth_exec 授权确认。"
+                " 名单实时扫描目录，skill 增删刷新本页即更新。</p>")
+        if not data["policy_file"]:
+            head += "<p class='warn'>⚠ skill_policy.yaml 不存在：所有 skill 均按未登记（默认拒绝）处理</p>"
+        for gname, items in data["groups"]:
+            rows = ""
+            for s in items:
+                risk, reg = data["risk_map"][s["name"]]
+                if not reg:
+                    risk_html = "<span style='color:#9fb3c0'>未登记 · 默认拒绝</span>"
+                elif risk == "read":
+                    risk_html = "<span class='ok'>read 只读</span>"
+                else:
+                    risk_html = "<span class='warn'>write 写（需授权）</span>"
+                wired = ("<span class='ok'>分析链路引用</span>" if s["name"] in referenced
+                         else "<span style='color:#9fb3c0'>引擎可用</span>")
+                desc = _e(s["description"])[:220]
+                if len(_e(s["description"])) > 220:
+                    desc += "…"
+                rows += (f"<tr><td style='white-space:nowrap'><code>{_e(s['name'])}</code></td>"
+                         f"<td style='font-size:12px'>{desc}</td>"
+                         f"<td style='white-space:nowrap'>{risk_html}</td>"
+                         f"<td style='white-space:nowrap'>{wired}</td></tr>")
+            parts.append(f"<div class='card'><h3 style='font-size:14px'>{_e(gname)}（{len(items)}）</h3>"
+                         "<table><tr><th>skill</th><th>触发场景（SKILL.md description）</th>"
+                         "<th>风险分级</th><th>接入状态</th></tr>" + rows + "</table></div>")
+        return page(head + "".join(parts))
 
     @app.post("/api/auth_exec/{exec_id}/confirm")
     def auth_exec_confirm(exec_id: int):

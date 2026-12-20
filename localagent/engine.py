@@ -91,7 +91,8 @@ c. 回查不到明细时 conclusion 标注"标题报警，明细未查到"，只
 "summary": str（列表展示用的极简摘要，≤30字，只说结论不谈过程；含订单号或批量提醒时可放宽到40字）,
 "evidence": [{{"action": str（排查动作，如 flyeye-log-query skill 查询 eagleEyeId=xxx）, "finding": str（关键发现/日志摘录，详细完整，含关键数值与原文摘录）, "source_type": str（code|yuque|report|log|monitor_raw，证据来源类型）, "source_ref": str（可回溯引用：代码 文件路径:行号 / 语雀链接 / 历史报告 run-xxx / 日志时间戳+应用名 / 报警原文）, "strength": str（A|B，可回溯到具体代码行/语雀文档/历史报告为A，仅描述性记录为B）}}],
 "anomalies": [{{"severity": "P1|P2|P3", "summary": str（≤30字精炼概括）}}],
-"suggestions": [{{"app": str（责任方：域内写应用名如 change-flight-tp；外部域写域/团队名如 行业平台/供应商渠道）, "feature": str（≤15字，问题点或修复点）, "action_type": "notify_external|tech_requirement", "action": str（一句话解决方向≤40字）, "params": {{}}}}]}}
+"suggestions": [{{"app": str（责任方：域内写应用名如 change-flight-tp；外部域写域/团队名如 行业平台/供应商渠道）, "feature": str（≤15字，问题点或修复点）, "action_type": "notify_external|tech_requirement", "action": str（一句话解决方向≤40字）, "params": {{}}}}],
+"skills_used": [str（本次取证实际使用的 skill 名列表，如 flyeye-log-query、sunfire-cli；未使用任何 skill 时输出 []）]}}
 建议动作规范（强制）：建议动作只基于确定性结论给出解决方向，只给方向、不复述证据，每条 action ≤40 字，params 恒为空对象，禁止把日志摘录/错误详情/冗长描述塞进建议。
 - 根因在外部域（行业平台、供应商渠道、其他团队系统）→ action_type=notify_external，app 写外部域/团队名；action 必须说清外部域的问题是什么——"不应返回失败"还是"返回数据缺失"，格式如"通知XX域排查XXX返回失败/数据缺失原因"；不替外部域做决策，禁止给外部域具体修复方案。
 - 根因在本域（改签域代码缺陷/配置缺失）→ action_type=tech_requirement，app 写本域应用名；action 必须说清是"兼容性缺陷"还是"逻辑漏洞"，并给针对性修复方向（类/模块级），格式如"提技术需求修复：升级XX jar消除XX错误"。
@@ -313,6 +314,25 @@ async def _run_with_downgrade(cfg, db, prompt, run_id):
     raise EngineUnavailable("所有引擎与模型均资源不可用：" + "; ".join(unavailable)[-400:])
 
 
+def _skill_hints(cfg, ctx_text):
+    """模式 A（PRD V5 / 技术方案 V2 §2.3）：按上下文关键词注入已登记 read 的 skill 摘要（≤3 个）。
+    仅策略文件登记过的只读 skill 才注入（未登记一律默认拒绝）；无命中返回空串，对存量分析零影响。"""
+    try:
+        from . import skillregistry as sreg
+        policy = sreg.load_policy(cfg)
+        if not policy["_file_exists"]:
+            return ""
+        kws = re.findall(r"[\u4e00-\u9fff]{2,4}|[A-Za-z][A-Za-z_-]{3,}", ctx_text)[:60]
+        hits = sreg.search(kws, policy=policy, limit=3)
+    except Exception:
+        return ""
+    if not hits:
+        return ""
+    lines = "\n".join(f"- {s['name']}：{s['description'][:120]}" for s in hits)
+    return ("\n\n【本次可用只读 skill 补充（按上下文关键词挑选，仅限只读取证；"
+            "实际使用的 skill 必须在输出 JSON 的 skills_used 中登记）】\n" + lines)
+
+
 async def analyze(cfg, db, context: dict, run_id):
     ctx_text = context.get("text", "") + " " + json.dumps(context.get("extra", {}), ensure_ascii=False)
     if cfg.mock:
@@ -321,6 +341,9 @@ async def analyze(cfg, db, context: dict, run_id):
         engine, version = "mock-qoder", "1.20.0"
     else:
         prompt = PROMPT_TEMPLATE.format(context=ctx_text)
+        hint = _skill_hints(cfg, ctx_text)
+        if hint:
+            prompt += hint
         result, engine, model = await _run_with_downgrade(cfg, db, prompt, run_id)
         version = model or "default-model"
         if result.get("anomalies") and not result.get("evidence"):

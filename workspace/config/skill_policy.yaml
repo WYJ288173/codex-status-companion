@@ -1,0 +1,46 @@
+# Skill 风险策略（技术方案 V2 §2.2.1）
+# LocalAgent 调用 skill 的本地安全边界：未登记 skill 一律按 write（默认拒绝自动调用）。
+# read  = 只读取证/分析，可注入分析 prompt 或直接经只读引擎档案调用
+# write = 产生外部副作用（建需求/建 CR/部署/发消息等），调用前必须过 auth_exec 授权确认
+# 首次登记按名称前缀批量归类：*-deploy/*-publish/*-create/ateye-switch → write；*-query/*-analysis/*-distill → read
+defaults:
+  unknown_risk: write
+skills:
+  # ---- 只读取证（模式 A 可注入分析 prompt）----
+  change-refund-knowledge-query: {risk: read}
+  change-refund-business-analysis: {risk: read}
+  change-refund-tech-brainstorm: {risk: read}
+  change-refund-tech-design: {risk: read}
+  change-refund-plan-writing: {risk: read}
+  change-refund-qa-review: {risk: read}
+  change-refund-self-review: {risk: read}
+  change-refund-case-report: {risk: read}
+  change-flight-business-analysis: {risk: read}
+  change-flight-tech-kb-update: {risk: read}
+  change-flight-outlet-inventory: {risk: read}
+  flyeye-log-query: {risk: read}
+  flyeye-order-db-query: {risk: read}
+  flight-refund-change-db-assets: {risk: read}
+  flight-refund-funds-analysis: {risk: read}
+  flight-order-data-query: {risk: read}
+  flightchange-order-query: {risk: read}
+  refund-business-analysis: {risk: read}
+  sunfire-cli: {risk: read}
+  ali-middleware: {risk: read}
+  change-log-ansisly: {risk: read}
+  log-analyzer: {risk: read}
+  kqs-replay-analysis: {risk: read}
+  memory: {risk: read}
+  change-refund-knowledge-query-biz: {risk: read}
+  # ---- 写操作（模式 B/C：授权确认后解锁）----
+  aone-requirement-create: {risk: write, confirm: pending_confirm}
+  change-refund-branch-prep: {risk: write, confirm: pending_confirm}
+  change-refund-deploy: {risk: write, confirm: pending_confirm}
+  change-refund-artifact-publish: {risk: write, confirm: pending_confirm}
+  change-refund-bug-fix: {risk: write, confirm: pending_confirm}
+  change-refund-cr-fix: {risk: write, confirm: pending_confirm}
+  change-refund-ci-fix: {risk: write, confirm: pending_confirm}
+  aone-deploy: {risk: write, confirm: pending_confirm}
+  aone-pipeline: {risk: write, confirm: pending_confirm}
+  aone-workitem: {risk: read}
+  ateye-switch: {risk: write, confirm: pending_confirm}

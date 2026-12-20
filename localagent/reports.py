@@ -77,6 +77,7 @@ def write_report(cfg, db, run_id, result, source, engine, kb_refs=None, audit_li
                         "evidence": ev, "anomalies": result.get("anomalies", []),
                         "suggestions": [s for s in result.get("suggestions", []) if s],
                         "correlation": result.get("correlation"),
+                        "skills_used": result.get("skills_used") or [],
                         "evidence_warning": result.get("evidence_warning", ""),
                         "audit": audit_lines or []}, f, ensure_ascii=False, indent=1)
     except Exception:

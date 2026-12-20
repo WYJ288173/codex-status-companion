@@ -243,3 +243,48 @@
 ## 遗留
 - v1 84/84、v13 18/18、v2~v15、v16 34/34 全绿。
 - git：本批（含 10-26 未提交批次）已分两笔提交并推送。
+
+# 交接存档追加（2026-12-20 · PRD-V5 批次一：宠物窗自愈 / 统一分页 / Skill 名单 / 模式 A）
+
+## 背景
+- PRD-V5（工作区 PRD-V5-开发集成与控制台优化.html）与技术方案 V2 已获用户认可，
+  按批准顺序执行批次一（#1/#3/#4 + 模式 A）；批次二（私聊收件箱 + skillrunner
+  模式 B + dev_requests 一键建需）待 Q1/Q3/Q4 决策，批次三（模式 C 编排）待 Q2。
+
+## 已交付（v17 17 项 + v18 24 项 + 全量回归 EXIT=0，服务已重启生效）
+1. 【PRD #1 宠物窗自愈】pet.py：onload 隐藏状态点、onerror 5 秒定时重试并带
+   cache-buster（?t=Date.now() 绕过 WKWebView 失败缓存）、状态切换统一走 setImg。
+   蓝圈根因 = onerror 永久降级 + 启动竞态 + WKWebView 失败缓存，纯前端自愈不再依赖重启。
+   实机验证：100x100 窗口 657 颜色桶、最高占比 4%，非纯色圆圈。
+2. 【PRD #3 统一分页】webapp._pager 模块级组件（常驻「共 N 条 · 第 x/y 页」、
+   页码窗口含首末页/省略号、跳页表单、每页条数切换且透传筛选参数）；
+   /history（per=20/50/100）、/alerts 消息清单（msg_per=10/20/50，range/筛选透传）、
+   /replies（从 LIMIT 200 截断改为真分页）三页接线。
+3. 【PRD #4 Skill 名单】新模块 localagent/skillregistry.py：扫描
+   ~/.qoder/skills/*/SKILL.md frontmatter（只读前 8KB，目录 mtime 缓存）、
+   risk 分级读 workspace/config/skill_policy.yaml（未登记一律 write=默认拒绝）、
+   前缀分组、policy_summary 汇总引擎 skill 告警。新增 /skills 路由：总数/分组表/
+   风险分级/未登记·默认拒绝标记/「分析链路引用」标记/策略未覆盖告警横幅。
+   本机实况：85 个 skill、7 组、34 个已登记。
+4. 【模式 A 只读 skill 注入】engine._skill_hints：按上下文关键词（汉字 2-4 /
+   字母词，前 60 个）匹配策略登记为 read 的 skill，注入 prompt 尾部，限 3 个；
+   策略文件缺失或零命中时返回空串（存量 mock/真实链路行为零变化）。
+   输出契约新增 skills_used，reports JSON 侧车落盘，run 详情页新增
+   「本次分析使用的 Skill」卡片（报告 JSON 有值才显示）。
+
+## 测试与验证
+- tests/test_v17_skill_registry.py（17 项）：scan/frontmatter 回退/mtime 缓存/
+  load_policy/risk_of 默认拒绝/search 只返回 read/grouped/policy_summary。
+- tests/test_v18_v5_batch1.py（24 项）：pet 源码断言、_pager 单测（505 条 11 页
+  出省略号、单页常驻计数、自定义字段名、参数透传）、三页接线、_skill_hints
+  封闭测试（SKILL_DIR 指向 fixture）。
+- test_v2_ui_engine.py 适配：标题文案改为「钉群消息清单（最近2小时）」+
+  分页常驻计数断言。全量回归 v1-v16 EXIT=0。
+- 服务重启前确认无 running runs；/skills、/history、/replies、/alerts 实测 200，
+  分页与 34 项登记渲染正常。
+
+## 遗留与下一步
+- 批次二：私聊收件箱 /private（Q3 private_collect 默认值）、skillrunner + 模式 B
+  （dev_requests Phase 1 一键建 Aone 需求，Q1 项目空间/指派人）、清理保留期 Q4。
+- 批次三：模式 C 退改套件四步编排（Q2 确认粒度）。
+- engine 侧 qodercli-task / qodercli-task-write profile 待批次二按技术方案落地。

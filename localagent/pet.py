@@ -30,8 +30,16 @@ function el(id){return document.getElementById(id)}
 function api(){return window.pywebview&&window.pywebview.api}
 function openU(path){fetch(base+'/api/open?path='+encodeURIComponent(path)).catch(()=>{})}
 const img=el('img');
-img.onerror=()=>{img.style.display='none';el('dot').style.display='block'};
-img.src=srcOf('idle');
+// 图片加载自愈（PRD V5 #1）：onerror 永久降级会让小窗永久变状态点（曾表现为蓝圈），
+// 现改为失败期间临时降级 + 5s 重试（cache-buster 绕过 WKWebView 失败缓存），onload 恢复
+let retryTimer=null;
+function setImg(st){img.src=srcOf(st)+'?t='+Date.now()}
+img.onload=()=>{img.style.display='';el('dot').style.display='none';
+ if(retryTimer){clearTimeout(retryTimer);retryTimer=null}}
+img.onerror=()=>{img.style.display='none';el('dot').style.display='block';
+ if(retryTimer)clearTimeout(retryTimer);
+ retryTimer=setTimeout(()=>setImg(curStatus||'idle'),5000)}
+setImg('idle');
 function flashToast(text){
  el('toast').style.display='block'; el('toast').textContent=text;
  setTimeout(()=>el('toast').style.display='none', 4000);
@@ -40,7 +48,7 @@ async function tick(){
  try{
   S=await (await fetch(base+'/api/state')).json();
   const st=S.status||'idle';
-  if(st!==curStatus){ curStatus=st; img.src=srcOf(st);
+  if(st!==curStatus){ curStatus=st; setImg(st);
     el('dot').style.background={idle:'#00c16a',working:'#38bdf8',attention:'#f59e0b',error:'#f87171'}[st]||'#00c16a'; }
   lastReport=S.last_report||''; paused=!!S.paused;
   const n=S.pending.length;

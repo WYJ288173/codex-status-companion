@@ -221,7 +221,8 @@ def html_of(path, **kw):
 
 h1 = html_of("/alerts")
 check("消息清单首屏正好 20 条", h1.count("原始全文") == 20, str(h1.count("原始全文")))
-check("默认最近2小时窗口", "钉群消息清单（最近2小时共" in h1, h1[h1.find("钉群消息清单"):][:60])
+check("默认最近2小时窗口", "钉群消息清单（最近2小时）" in h1, h1[h1.find("钉群消息清单"):][:60])
+check("分页常驻计数（V5 #3 统一组件）", "共 " in h1 and "第 1/" in h1)
 check("提供时间范围切换", "range=yesterday" in h1 and "range=3d" in h1)
 check("提供翻页入口", "msg_page=2" in h1)
 check("统一搜索条（时间/群/级别/关键词/匹配规则）",
