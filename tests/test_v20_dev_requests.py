@@ -92,7 +92,10 @@ async def main():
                 "evidence": [{"action": "flyeye-log-query 查 trace", "finding": "NPE at CreatePnrAdapterServiceImpl",
                               "source_type": "log", "source_ref": "trace-123", "strength": "A"}],
                 "anomalies": [{"severity": "P2", "summary": "验价 NPE 5 次"}],
-                "suggestions": [], "skills_used": ["flyeye-log-query"]}
+                "suggestions": [{"app": "change-flight-tp", "feature": "验价失败分支错误码透传",
+                                 "action_type": "tech_requirement",
+                                 "action": "修复失败分支裸 return，透传行业错误码"}],
+                "skills_used": ["flyeye-log-query"]}
     open(os.path.join(ws, rep_rel[:-3] + ".json"), "w").write(json.dumps(rep_json, ensure_ascii=False))
     # /alerts 默认窗口为最近 2 小时：fixture 时间相对 now 生成，避免随日期推移失效
     from datetime import datetime as _dt, timedelta as _td
@@ -141,6 +144,43 @@ async def main():
     h = html_of("/alerts")
     check("报警中心含登记为需求按钮", "登记为需求" in h and f"devReq('{run_id}')" in h)
     check("未登记前无闭环标记", "需求已登记" not in h)
+
+    # ---------- 3b. V28 意图闸：通知类/无问题 run 拒绝登记 ----------
+    def _mk_run(rid, rep_extra, report=None):
+        rel = f"reports/2026-12-20/{rid}.md"
+        open(os.path.join(ws, rel), "w").write("# t")
+        if report is not None:
+            open(os.path.join(ws, rel[:-3] + ".json"), "w").write(
+                json.dumps(report, ensure_ascii=False))
+        db.insert("runs", run_id=rid, task_id="t", trigger_type="dingtalk",
+                  source="改签底座质量监控", status="success", engine="mock-qoder",
+                  engine_version="1.0", started_at=_t.strftime("%Y-%m-%d %H:%M:%S"),
+                  finished_at=_t.strftime("%Y-%m-%d %H:%M:%S"), report_path=rel,
+                  error_msg=None, source_text="通知类消息")
+        db.insert("alerts", alert_id=f"al-{rid}", run_id=rid,
+                  source_group="改签底座质量监控", severity="P3", summary="通知", detail="",
+                  status="pending", created_at=_t.strftime("%Y-%m-%d %H:%M:%S"),
+                  acked_at=None, ignore_until=None, reopen_at=None)
+
+    _mk_run("run-v20-normal", None,
+            {"normal": True, "summary": "正常通知", "conclusion": "无问题",
+             "suggestions": []})
+    j = await routes["/api/dev_request/create"].endpoint(
+        FakeReq({"run_id": "run-v20-normal"}))
+    check("normal=True 通知类 run 拒绝登记", "不满足登记技术需求条件" in (j.get("error") or ""), str(j))
+    _mk_run("run-v20-notify", None,
+            {"normal": False, "summary": "外部域通知", "conclusion": "外部域问题",
+             "suggestions": [{"app": "外部系统", "feature": "x",
+                              "action_type": "manual_follow", "action": "人工跟进"}]})
+    j = await routes["/api/dev_request/create"].endpoint(
+        FakeReq({"run_id": "run-v20-notify"}))
+    check("无 tech_requirement 建议的 run 拒绝登记", "不含本域技术需求" in (j.get("error") or ""), str(j))
+    check("被拒 run 零草稿落库", db.one(
+        "SELECT COUNT(*) c FROM dev_requests WHERE source_run_id IN "
+        "('run-v20-normal','run-v20-notify')")["c"] == 0)
+    h = html_of("/alerts")
+    check("报警中心通知类 run 不渲染登记按钮（占位符）",
+          "仅判定有问题且建议含本域技术需求的 run 可登记" in h)
 
     # ---------- 4. 草稿生成（零外部写红线） ----------
     j = await routes["/api/dev_request/create"].endpoint(FakeReq({"run_id": run_id}))
@@ -239,10 +279,17 @@ async def main():
 
     # ---------- 9. 失败可重试 ----------
     run2 = "run-v20-dev2"
+    rel2 = f"reports/2026-12-20/{run2}.md"
+    open(os.path.join(ws, rel2), "w").write("# t")
+    open(os.path.join(ws, rel2[:-3] + ".json"), "w").write(json.dumps(
+        {"run_id": run2, "normal": False, "summary": "订单9985903660002 退款失败",
+         "conclusion": "退款链路失败", "suggestions": [
+             {"app": "flyrp", "feature": "退款失败修复", "action_type": "tech_requirement",
+              "action": "修复退款失败"}]}, ensure_ascii=False))
     db.insert("runs", run_id=run2, task_id="t", trigger_type="dingtalk",
               source="改签底座质量监控", status="success", engine="mock-qoder",
               engine_version="1.0", started_at="2026-12-20 11:00:00",
-              finished_at="2026-12-20 11:02:00", report_path=None, error_msg=None,
+              finished_at="2026-12-20 11:02:00", report_path=rel2, error_msg=None,
               source_text="订单9985903660002 退款失败")
     j = await routes["/api/dev_request/create"].endpoint(FakeReq({"run_id": run2}))
     rid2 = j["id"]

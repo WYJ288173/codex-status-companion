@@ -247,7 +247,7 @@ async def main():
     check("意图标签渲染", "[执行]" in h and "[咨询]" in h and "判定该报警" in h)
     check("来源徽标渲染", ">私聊<" in h and ">@我<" in h and ">报警<" in h)
     check("异常等级渲染", ">P2<" in h)
-    check("筛选区渲染", "待确认回复" in h and "报警群" in h and "关键词" in h)
+    check("筛选区渲染", "待确认回复" in h and "钉群（@我+报警）" in h and "关键词" in h)
     check("钻入旧页链接", "/replies" in h and "/authlist" in h)
     check("跳过消息带规则注记", "duplicate_alert" in h)
 
@@ -284,8 +284,12 @@ async def main():
     check("报警中心照常渲染", "报警中心" in h)
     h = html_of("/replies")
     check("待回复工作台照常渲染", "待回复工作台" in h)
-    h = html_of("/private")
-    check("私聊收件箱照常渲染", "私聊与@我 收件箱" in h)
+    red = routes["/private"].endpoint()
+    check("私聊旧链接 307 重定向（V28 并入消息中枢）",
+          getattr(red, "status_code", None) == 307
+          and "/inbox?source=private" in (red.headers.get("location") or ""))
+    h = html_of("/inbox", source="private")
+    check("私聊分类照常渲染", "消息中枢 · 私聊消息" in h)
     h = html_of("/inbox", state="reply")
     check("筛选参数透传分页", "state=reply" in h)
 

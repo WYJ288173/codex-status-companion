@@ -110,7 +110,9 @@ def severity_of(alert_rows):
 
 def collect(db, cfg, source="", itype="", state="", kw="", days=3, limit=2000):
     """读时组装收件箱列表（设计 §5.1 消息列表）。
-    source: ""/private/at_me/alert；itype: ""/consult/execute；state: 状态分组
+    source: ""/private/group/at_me/alert（group=钉群=at_me+alert，与 private
+    构成消息中枢两大分类；at_me/alert 为兼容旧链接的子集筛选）；
+    itype: ""/consult/execute；state: 状态分组
     ""/pending/reply/auth/done/ignored；kw 关键词；days 时间窗（0=全部 30 天）。
     返回 (items, total)：items 已按 received_at 倒序 + 需人工介入置顶。"""
     from .intent import intent_of
@@ -123,6 +125,8 @@ def collect(db, cfg, source="", itype="", state="", kw="", days=3, limit=2000):
     if kw:
         sql += " AND m.source_text LIKE ?"
         args.append(f"%{kw}%")
+    if source == "private":
+        sql += " AND m.conversation_type='private'"
     sql += " ORDER BY m.received_at DESC, m.rowid DESC LIMIT ?"
     args.append(limit)
     rows = [dict(r) for r in db.q(sql, *args)]
@@ -155,7 +159,9 @@ def collect(db, cfg, source="", itype="", state="", kw="", days=3, limit=2000):
         m_source = derive_source(r, run)
         intent = intent_of(r)
         itype_v = r.get("intent_type") or (intent or {}).get("type") or ""
-        if source and m_source != source:
+        if source == "group" and m_source not in ("at_me", "alert"):
+            continue
+        if source in ("at_me", "alert") and m_source != source:
             continue
         if itype and itype_v != itype:
             continue
@@ -330,7 +336,8 @@ def chain_of(db, cfg, msg_row):
 
 
 def action_href(item):
-    """Phase 1 读视图：按统一状态给出旧页处理入口（动作迁移是 Phase 3）。"""
+    """Phase 1 读视图：按统一状态给出旧页处理入口（动作迁移是 Phase 3）。
+    @我群消息属钉群分类，入口回消息中枢钉群视图；私聊仍钻会话详情。"""
     st, src = item["state"], item["source"]
     if st in ("pending_reply", "expired"):
         return "/replies", "去待回复工作台"
@@ -345,7 +352,7 @@ def action_href(item):
         sess = item["msg"]["group_name"]
         return f"/private/conv?sess={_u.quote(sess)}", "去会话详情"
     if src == "at_me":
-        return "/private", "去私聊收件箱"
+        return "/inbox?source=group", "去钉群分类"
     return "", ""
 
 
@@ -358,3 +365,51 @@ def state_counts(items):
         if it["state"] == "needs_human":
             counts["needs_human"] += 1
     return counts
+
+
+def private_sessions(db, cfg, kw="", days=30, limit=50, offset=0):
+    """消息中枢·私聊分类（一对一单聊）：会话聚合视图（自 /private 页移植，
+    仅 conversation_type='private'，@我群消息归钉群分类不入此视图）。
+    返回 (rows, total, pend, expd, concl)：pend/expd 按会话的待回复/过期
+    草稿计数，concl 会话最近分析结论。"""
+    from datetime import datetime as _dt, timedelta as _td
+    from .dingtalk import CST as _CST
+    ign_days = int(cfg.agent.get("storage", {}).get("private_ignored_days", 30))
+    cutoff = (_dt.now(_CST) - _td(days=ign_days)).strftime("%Y-%m-%d")
+    where = "m.conversation_type='private'"
+    args = []
+    if kw:
+        where += " AND m.source_text LIKE ?"
+        args.append(f"%{kw}%")
+    if days in (1, 3, 7, 30):
+        where += " AND m.received_at >= ?"
+        args.append((_dt.now(_CST) - _td(days=days)).isoformat(timespec="seconds"))
+    total = db.one(f"SELECT COUNT(DISTINCT m.group_name) c FROM messages m "
+                   f"WHERE {where}", *args)["c"]
+    rows = [dict(r) for r in db.q(
+        f"SELECT m.group_name AS sess, COUNT(*) AS msg_cnt, "
+        f"MAX(m.received_at) AS last_at, "
+        f"SUM(CASE WHEN m.run_id IS NULL THEN 1 ELSE 0 END) AS unanalyzed "
+        f"FROM messages m WHERE {where} GROUP BY m.group_name "
+        f"ORDER BY last_at DESC LIMIT ? OFFSET ?", *args, limit, offset)]
+    sess_names = [r["sess"] for r in rows]
+    pend, expd, concl = {}, {}, {}
+    if sess_names:
+        ph = ",".join("?" for _ in sess_names)
+        for r in db.q("SELECT m.group_name AS sess, ae.ts AS ts FROM auth_exec ae "
+                      "JOIN messages m ON ae.run_id=m.run_id "
+                      f"WHERE ae.exec_result='pending_reply' AND m.conversation_type='private' "
+                      f"AND m.group_name IN ({ph})", *sess_names):
+            box = expd if (r["ts"] or "")[:10] < cutoff else pend
+            box[r["sess"]] = box.get(r["sess"], 0) + 1
+        for r in db.q("SELECT m.group_name AS sess, ae.payload FROM auth_exec ae "
+                      "JOIN messages m ON ae.run_id=m.run_id "
+                      "WHERE ae.action_type='message_write' AND m.conversation_type='private' "
+                      f"AND m.group_name IN ({ph}) ORDER BY ae.id DESC LIMIT 300",
+                      *sess_names):
+            if r["sess"] not in concl:
+                try:
+                    concl[r["sess"]] = (json.loads(r["payload"] or "{}") or {}).get("summary") or ""
+                except Exception:
+                    concl[r["sess"]] = ""
+    return rows, total, pend, expd, concl

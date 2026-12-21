@@ -759,3 +759,52 @@
   中断（PRD 12.8）」，30 分钟游标回退重分析链路正常，dws 轮询恢复正常。
 - 待观察：重启后新未命中告警的真实引擎 run 是否产出合规 candidate_solution
   （code 命名/真实 write_entry_id/详情页草稿预览呈现）。
+
+---
+
+## 批次七（V28）：消息中枢分类边界重优化 + 开发需求意图闸（用户指令 B）
+
+### 背景
+用户三条反馈：①钉群 @我 消息被当成私聊展示（/private 页
+PRIVATE_FILTER 混含 at_me_direct）；②私聊收件箱与消息中枢边界不清；
+③机器猪通知类消息进入开发需求（意图闸缺失）。
+
+### 关键改动
+1. 【inbox.py】collect source 边界：group=钉群（at_me+alert）与
+   private=一对一单聊（conversation_type='private'）构成两大分类；
+   action_href @我闭环态入口改 /inbox?source=group「去钉群分类」；
+   新增 private_sessions（自 /private 移植：仅一对一单聊会话聚合，
+   待回复/过期/最近结论计数，kw 检索，不加时间窗）。
+2. 【webapp.py】/inbox 两大分类：tabs（全部/钉群消息/私聊消息）+
+   筛选下拉（钉群（@我+报警）/私聊（一对一）/钉群·仅@我/钉群·仅报警）；
+   source=private 渲染会话聚合卡片（紫私聊徽标 + 采集开关 + 清理入口 +
+   占用统计，完整移植旧 /private 功能与 JS）；/private 307 重定向到
+   /inbox?source=private（旧链接保留）；/private/conv 非一对一私聊会话
+   拒绝（引导去钉群分类）；导航去掉独立私聊收件箱入口；PRIVATE_FILTER
+   纯化后无引用删除。
+3. 【webapp.py】V28 意图闸双闸：/api/dev_request/create 校验报告
+   normal is False 且 suggestions 含 action_type=tech_requirement 才
+   允许登记（通知类/外部域/无问题一律拒绝）；报警中心「登记为需求」
+   按钮仅 eligible run 渲染，否则占位符说明。
+4. 【生产库】悬挂 dev_requests 行（机器猪残留 run-e3702a0add80）删除 +
+   审计 request_purged_dangling。
+5. 【边界设计答复（用户 Q2）】私聊收件箱已并入消息中枢·私聊分类
+   （/private 重定向、/private/conv 保留为会话详情钻入页）；@我群消息
+   归钉群分类；动作区 Phase 3 统一收敛到 /inbox。
+
+### 测试与验证
+- tests/test_v28_boundary.py（31 项）：collect source 过滤矩阵、
+  action_href 分类入口、/inbox tabs 与筛选、@我群不进私聊视图、
+  /private 307、/private/conv 拒绝钉群会话、导航收敛、dev API 双闸、
+  报警中心按钮 gating。
+- tests/test_v19_private_inbox.py 更新（50 项）：/private 307 断言、
+  会话视图检查改走 /inbox?source=private、@我群不入私聊分类翻转断言。
+- tests/test_v20_dev_requests.py 更新（55 项）：fixture 补
+  tech_requirement 建议 + 通知类/外部域拒绝闸检查。
+- tests/test_v24_inbox.py 更新（58 项）：筛选区新标签 + 私聊页重定向。
+- 全量回归 29 个测试文件全部 exit 0。
+
+### 遗留与下一步
+- Phase 3（后续批次）：收件箱动作区迁移 → 旧页重定向 → 导航收敛。
+- 待真实验证：/inbox?source=group 与 ?source=private 渲染、/private
+  重定向、报警中心按钮 gating 真实效果。

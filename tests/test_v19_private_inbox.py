@@ -122,7 +122,7 @@ async def main():
     check("@我消息被分析", r3.get("handled") and r3.get("run_id"), str(r3))
     check("@我授权前同样不发送", reply_sent_count() == c0, str(reply_sent_count()))
 
-    # ---------- 3. /private 收件箱页面 ----------
+    # ---------- 3. 消息中枢·私聊分类（/private 旧链接 307 重定向） ----------
     from localagent import webapp
     w = webapp.build_app(app)
     routes = {getattr(r, "path", ""): r for r in w.routes}
@@ -132,12 +132,16 @@ async def main():
         if inspect.isawaitable(j):
             j = asyncio.get_event_loop().run_until_complete(j)
         return j.body.decode()
-    h = html_of("/private")
-    check("收件箱页可访问", "私聊与@我 收件箱" in h, h[:120])
-    check("采集开关显示默认开启", "私聊采集" in h and "已开启" in h and "未开启" not in h, h[:300])
-    check("私聊会话卡片聚合", "私聊:张三" not in h and ">张三<" in h.replace("</b>", "<")
-          and "张三" in h, h[:300])
-    check("@我群会话进入统一收件箱", "同事甲" not in h and "答疑群" in h and "@我群" in h, h[:400])
+    red = routes["/private"].endpoint()
+    check("/private 旧链接 307 重定向到私聊分类",
+          getattr(red, "status_code", None) == 307
+          and "/inbox?source=private" in (red.headers.get("location") or ""),
+          str(getattr(red, "status_code", None)))
+    h = html_of("/inbox", source="private")
+    check("私聊分类页可访问", "消息中枢 · 私聊消息" in h, h[:120])
+    check("采集开关显示默认开启", "采集开启" in h and "采集关闭" not in h, h[:300])
+    check("私聊会话卡片聚合", "私聊:张三" not in h and "张三" in h, h[:300])
+    check("V28 边界：@我群会话不进私聊分类", "同事甲" not in h and "答疑群" not in h, h[:400])
     check("会话卡片含待回复与未分析计数", "待回复 1" in h and "未分析 1" in h, h)
     check("闲聊会话只记录展示", "李四" in h)
     check("清理入口与保留期说明", "清理过期未采纳" in h and "30" in h and "90" in h)
@@ -172,8 +176,8 @@ async def main():
                                   "summary": "旧结论", "anomalies": []}, ensure_ascii=False))
     hv3 = html_of("/private/conv", sess="私聊:王五")
     check("超期待回复渲染为已过期", "已过期</span>" in hv3, hv3[:300])
-    h2 = html_of("/private")
-    check("收件箱卡片含已过期计数", "已过期 1" in h2, h2)
+    h2 = html_of("/inbox", source="private")
+    check("私聊分类卡片含已过期计数", "已过期 1" in h2, h2)
 
     # ---------- 6. reply_all 批量回复：不确定表述跳过 + 正常发送 ----------
     class FakeReq:
@@ -216,8 +220,8 @@ async def main():
         "private_collect"]
     check("开关写入 agent.yaml 持久化", yv is False, str(yv))
     check("热生效：运行态 cfg 已切换", app.pipeline.cfg.dingtalk.get("private_collect") is False)
-    h3 = html_of("/private")
-    check("关闭态显示引导语", "未开启" in h3 and "私聊采集未开启" in h3, h3[:400])
+    h3 = html_of("/inbox", source="private")
+    check("关闭态显示引导语", "采集关闭" in h3 and "开启私聊采集" in h3, h3[:400])
     check("关闭态历史会话仍可查看", "张三" in h3)
     j = routes["/api/settings/private_collect_toggle"].endpoint()
     check("toggle 重新开启", j.get("private_collect") is True, str(j))
