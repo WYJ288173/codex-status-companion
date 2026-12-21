@@ -226,6 +226,46 @@ async def main():
     n = db.q("SELECT COUNT(*) c FROM audit_logs WHERE action='inbox_bulk_delete'")
     check("批量删除动作全部落审计（6 次成功调用）", n[0]["c"] == 6, str(dict(n[0])))
 
+    # ---------- 8. 审计日志页：分页/筛选/勾选/单删/批删/全部删除 ----------
+    for i in range(3):
+        db.audit("testcat", "test_audit_del", f"t{i}", f"detail-{i}")
+    db.audit("testcat2", "test_audit_keep", "keep", "detail-keep")
+    db.conn.commit()
+
+    h = html_of("/audit", days="0", cat="testcat")
+    check("审计页渲染分页/勾选/删除工具条",
+          "class='sel'" in h and "audBulkDelete()" in h
+          and "全部勾选（跨页，按当前筛选）" in h and "共 3 条" in h
+          and "audDelOne(" in h and "audDelAll()" in h)
+    check("审计页跨页持久化与全选数据源",
+          "auditBulkLogIds" in h and "/api/audit/ids" in h)
+    h = html_of("/audit", days="0", cat="testcat", kw="detail-1")
+    check("审计页 kw 模糊筛选（action/对象/详情）",
+          "共 1 条" in h and "detail-1" in h and "detail-0" not in h)
+    h = html_of("/audit", days="", page_n="", per="")
+    check("审计页跳页空参容错", "审计日志" in h)
+
+    j = routes["/api/audit/ids"].endpoint(days="0", cat="testcat")
+    ids = j["log_ids"]
+    check("audit ids 按分类筛选返回字符串 id",
+          j["total"] == 3 and len(ids) == 3
+          and all(isinstance(x, str) for x in ids), str(j))
+
+    audit_api = routes["/api/audit/bulk_delete"].endpoint
+    j = await audit_api(FakeReq({"log_ids": [int(ids[0])]}))
+    check("审计单条删除", j.get("deleted") == 1 and db.one(
+        "SELECT COUNT(*) c FROM audit_logs WHERE category='testcat'")["c"] == 2, str(j))
+    j = await audit_api(FakeReq({"log_ids": ids[1:]}))
+    check("审计批量删除（字符串 id 兼容）", j.get("deleted") == 2 and db.one(
+        "SELECT COUNT(*) c FROM audit_logs WHERE category='testcat'")["c"] == 0, str(j))
+    j = await audit_api(FakeReq({"all": True, "days": "0", "cat": "testcat2", "kw": ""}))
+    check("全部删除按当前筛选整删", j.get("deleted") == 1 and db.one(
+        "SELECT COUNT(*) c FROM audit_logs WHERE category='testcat2'")["c"] == 0, str(j))
+    n = db.q("SELECT COUNT(*) c FROM audit_logs WHERE action='audit_bulk_delete'")
+    check("审计删除动作留痕（删后写入新记录）", n[0]["c"] == 3, str(dict(n[0])))
+    j = await audit_api(FakeReq({}))
+    check("审计删除空参报错", bool(j.get("error")), str(j))
+
     print(f"\nOK {sum(1 for _, ok in PASS if ok)}/{len(PASS)} 项全部通过")
     return 0
 

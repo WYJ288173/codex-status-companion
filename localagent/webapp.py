@@ -207,6 +207,26 @@ def _int(v, default):
         return default
 
 
+def _audit_where(days, cat, kw):
+    """审计日志筛选条件（/audit 页与 ids/bulk_delete API 共用）：
+    days 时间窗（0=不限）、cat 分类、kw 模糊（action/target/detail）。"""
+    from datetime import datetime, timedelta
+    from .dingtalk import CST
+    days = min(_int(days, 7), 30)
+    sql, args = "1=1", []
+    if days > 0:
+        cutoff = (datetime.now(CST) - timedelta(days=days)).isoformat(timespec="seconds")
+        sql = "ts >= ?"
+        args = [cutoff]
+    if cat:
+        sql += " AND category=?"
+        args.append(cat)
+    if kw:
+        sql += " AND (action LIKE ? OR target LIKE ? OR detail LIKE ?)"
+        args.extend([f"%{kw}%"] * 3)
+    return sql, args
+
+
 def _pager(path, params, total, per, page_n, page_field="page_n", per_field="per",
            per_choices=(20, 50, 100)):
     """统一分页组件（PRD V5 #3）：页码条 + 跳页 + 每页条数，筛选参数完整透传。
@@ -3454,34 +3474,169 @@ if(j.error)alert(j.error);location.reload()}
         return {"ok": True}
 
     @app.get("/audit", response_class=HTMLResponse)
-    def audit_page(days: int = 7, cat: str = ""):
-        from datetime import datetime, timedelta
-        from .dingtalk import CST
-        days = min(days, 30)
-        cutoff = (datetime.now(CST) - timedelta(days=days)).isoformat(timespec="seconds")
-        sql = "SELECT * FROM audit_logs WHERE ts >= ?"
-        args = [cutoff]
-        if cat:
-            sql += " AND category=?"; args.append(cat)
-        rows = db.q(sql + " ORDER BY log_id DESC LIMIT 500", *args)
-        cats = [r["c"] for r in db.q("SELECT DISTINCT category c FROM audit_logs WHERE ts >= ?", cutoff)]
+    def audit_page(days: str = "7", cat: str = "", kw: str = "",
+                   page_n: str = "1", per: str = "50"):
+        from . import render as rdr
+        days = _int(days, 7)
+        days = 0 if days < 0 else min(days, 30)
+        page_n = _int(page_n, 1)
+        per = _int(per, 50)
+        where, args = _audit_where(days, cat, kw)
+        total = db.one(f"SELECT COUNT(*) c FROM audit_logs WHERE {where}", *args)["c"]
+        pages = max(1, (total + per - 1) // per)
+        page_n = max(1, min(page_n, pages))
+        rows = db.q(f"SELECT * FROM audit_logs WHERE {where} "
+                    f"ORDER BY log_id DESC LIMIT {per} OFFSET {(page_n - 1) * per}", *args)
+        cats = [r["c"] for r in db.q("SELECT DISTINCT category c FROM audit_logs")]
         sensitive = ("writes", "reply", "toggle", "pause", "quit", "delete", "confirm", "edited")
-        c_opts = "".join(f"<option value='{c}'{' selected' if c == cat else ''}>{c}</option>" for c in cats)
-        links = " ".join(f"<a style='color:#7ee7b0' href='/audit?days={d}'>{label}</a>"
-                         for d, label in ((1, "1天"), (7, "7天"), (30, "30天")))
-        body = (f"<div class='card'><h2>审计日志（最近 {days} 天，前 500 条，<span class='err'>红色=敏感操作</span>）</h2>"
-                f"<p>{links}</p>"
-                f"<form method='get'><input type='hidden' name='days' value='{days}'>"
-                f"分类 <select name='cat'><option value=''>全部</option>{c_opts}</select> "
-                f"<button class='gray'>筛选</button></form><table>"
-                "<tr><th>时间</th><th>分类</th><th>动作</th><th>对象</th><th>详情</th><th>run</th></tr>")
+        c_opts = "".join(f"<option value='{rdr.esc(c)}'{' selected' if c == cat else ''}>"
+                         f"{rdr.esc(c)}</option>" for c in cats)
+        d_sel = "".join(f"<option value='{d}'{' selected' if d == days else ''}>{lb}</option>"
+                        for d, lb in ((0, "全部时间"), (1, "近1天"), (7, "近7天"), (30, "近30天")))
+        flt = ("<form method='get' action='/audit' style='display:flex;gap:8px;"
+               "flex-wrap:wrap;align-items:center;font-size:12px'>"
+               f"<select name='days'>{d_sel}</select> "
+               f"分类 <select name='cat'><option value=''>全部</option>{c_opts}</select> "
+               f"<input name='kw' style='width:140px' placeholder='动作/对象/详情模糊筛选' "
+               f"value='{rdr.esc(kw)}'> "
+               "<button class='gray' style='font-size:11px;padding:2px 8px'>筛选</button></form>")
+        bar = ("<div style='margin:8px 0;display:flex;gap:10px;align-items:center;"
+               "font-size:12px;flex-wrap:wrap'>"
+               "<label style='cursor:pointer'><input type='checkbox' "
+               "onchange='audSelPage(this)'>全选本页</label>"
+               "<button class='gray' style='font-size:11px;padding:2px 8px' "
+               "onclick='audSelAllIds()'>全部勾选（跨页，按当前筛选）</button>"
+               "<button class='gray' style='font-size:11px;padding:2px 8px' "
+               "onclick='audBulkDelete()'>删除选中</button>"
+               "<button class='gray' style='font-size:11px;padding:2px 8px' "
+               "onclick='audDelAll()'>全部删除（按当前筛选）</button>"
+               "<span id='audSelCount' style='color:#38bdf8'></span>"
+               "<button class='gray' style='font-size:11px;padding:2px 8px' "
+               "onclick='audSelClear()'>清空选择</button>"
+               "<span style='color:#9fb3c0'>勾选跨页/跨筛选累计；删除动作本身会留审计"
+               "记录</span></div>")
+        js = """<script>
+const AUD_KEY='auditBulkLogIds';
+const audLoad=()=>{try{return JSON.parse(localStorage.getItem(AUD_KEY))||[]}catch(e){return[]}};
+const audSave=a=>localStorage.setItem(AUD_KEY,JSON.stringify(a));
+function audSelUI(){const s=audLoad();
+const all=[...document.querySelectorAll('.sel')];
+all.forEach(x=>{if(s.includes(String(x.value)))x.checked=true});
+const el=document.getElementById('audSelCount');
+if(el)el.textContent=s.length?('已选 '+s.length+' 条（跨页累计）'):''}
+function audTrack(cb){let s=audLoad();
+if(cb.checked){if(!s.includes(cb.value))s.push(cb.value)}
+else{s=s.filter(x=>x!==cb.value)}
+audSave(s);audSelUI()}
+function audSelPage(cb){let s=audLoad();
+document.querySelectorAll('.sel').forEach(x=>{
+if(cb.checked){if(!s.includes(x.value))s.push(x.value)}
+else{s=s.filter(v=>v!==x.value)}
+x.checked=cb.checked});
+audSave(s);audSelUI()}
+function audSelClear(){audSave([]);
+document.querySelectorAll('.sel').forEach(x=>x.checked=false);audSelUI()}
+async function audSelAllIds(){try{
+const r=await fetch('/api/audit/ids'+location.search);
+const j=await r.json();if(j.error)throw new Error(j.error);
+audSave(j.log_ids||[]);audSelUI();
+alert('已勾选当前筛选下全部 '+(j.log_ids||[]).length+' 条（共 '+j.total+' 条，跨页累计）')
+}catch(e){alert('全部勾选失败：'+e.message)}}
+async function audBulkDelete(){const ids=audLoad();
+if(!ids.length){alert('请先勾选要删除的日志');return}
+if(!confirm('删除已选的 '+ids.length+' 条审计日志（跨页/跨筛选累计）？不可恢复。'))return;
+let del=0,err=null;
+for(let i=0;i<ids.length;i+=400){try{
+const r=await fetch('/api/audit/bulk_delete',{method:'POST',
+headers:{'Content-Type':'application/json'},
+body:JSON.stringify({log_ids:ids.slice(i,i+400)})});
+const j=await r.json();if(j.error)throw new Error(j.error);del+=j.deleted
+}catch(e){err=e;break}}
+if(err){alert('部分删除失败：'+err.message+'（已删 '+del+' 条），选择已保留可重试');return}
+audSave([]);alert('已删除 '+del+' 条审计日志');location.reload()}
+async function audDelOne(id){if(!confirm('删除该条审计日志？'))return;try{
+const r=await fetch('/api/audit/bulk_delete',{method:'POST',
+headers:{'Content-Type':'application/json'},body:JSON.stringify({log_ids:[id]})});
+const j=await r.json();if(j.error)throw new Error(j.error);
+let s=audLoad().filter(x=>x!==String(id));audSave(s);location.reload()
+}catch(e){alert('删除失败：'+e.message)}}
+async function audDelAll(){try{
+const r=await fetch('/api/audit/ids'+location.search);
+const j=await r.json();if(j.error)throw new Error(j.error);
+if(!j.total){alert('当前筛选下没有日志');return}
+if(!confirm('删除当前筛选下全部 '+j.total+' 条审计日志？不可恢复。'))return;
+const p=new URLSearchParams(location.search);
+const r2=await fetch('/api/audit/bulk_delete',{method:'POST',
+headers:{'Content-Type':'application/json'},body:JSON.stringify({all:true,
+days:p.get('days')||'7',cat:p.get('cat')||'',kw:p.get('kw')||''})});
+const j2=await r2.json();if(j2.error)throw new Error(j2.error);
+audSave([]);alert('已删除 '+j2.deleted+' 条审计日志');location.reload()
+}catch(e){alert('全部删除失败：'+e.message)}}
+audSelUI();
+</script>"""
+        body = (f"<div class='card'><h2>审计日志（"
+                + ("全部时间" if days == 0 else f"最近 {days} 天")
+                + f"，共 {total} 条，<span class='err'>红色=敏感操作</span>）</h2>"
+                + flt + bar + "<table>"
+                "<tr><th><input type='checkbox' onchange='audSelPage(this)' "
+                "title='全选本页'></th><th>时间</th><th>分类</th><th>动作</th>"
+                "<th>对象</th><th>详情</th><th>run</th><th>操作</th></tr>")
         for a in rows:
             act = a["action"] or ""
             is_sens = a["category"] == "auth" or any(k in act for k in sensitive)
             cls = " style='color:#f87171'" if is_sens else ""
-            body += (f"<tr{cls}><td>{a['ts']}</td><td>{a['category']}</td><td>{act}</td>"
-                     f"<td>{a['target']}</td><td>{(a['detail'] or '')[:120]}</td><td>{a['run_id'] or '-'}</td></tr>")
-        return page(body + "</table></div>")
+            body += (f"<tr{cls}><td><input type='checkbox' class='sel' "
+                     f"value='{a['log_id']}' onchange='audTrack(this)' "
+                     f"title='勾选以批量删除（跨页累计）'></td>"
+                     f"<td>{a['ts']}</td><td>{a['category']}</td><td>{act}</td>"
+                     f"<td>{a['target']}</td><td>{(a['detail'] or '')[:120]}</td>"
+                     f"<td>{a['run_id'] or '-'}</td>"
+                     f"<td><button class='gray' style='font-size:11px;padding:1px 6px' "
+                     f"onclick='audDelOne({a['log_id']})'>删</button></td></tr>")
+        body += "</table>"
+        body += _pager("/audit", {"days": days, "cat": cat, "kw": kw}, total, per, page_n)
+        return page(body + js + "</div>")
+
+    @app.get("/api/audit/ids")
+    def audit_bulk_ids_api(days: str = "7", cat: str = "", kw: str = ""):
+        """审计日志「全部勾选（跨页）」：当前筛选下全部 log_id（原始值，
+        与页面 checkbox value 一致）。上限 5000。"""
+        where, args = _audit_where(days, cat, kw)
+        rows = db.q(f"SELECT log_id FROM audit_logs WHERE {where} "
+                    "ORDER BY log_id DESC LIMIT 5000", *args)
+        total = db.one(f"SELECT COUNT(*) c FROM audit_logs WHERE {where}", *args)["c"]
+        # str 化与页面 checkbox value 类型一致（localStorage 选择集去重依赖）
+        return {"total": total, "log_ids": [str(r["log_id"]) for r in rows]}
+
+    @app.post("/api/audit/bulk_delete")
+    async def audit_bulk_delete_api(request: Request):
+        """审计日志批量删除：{log_ids} 按主键删（含单条删除）；{all: true,
+        days/cat/kw} 按当前筛选整删（单条 SQL，无上限）。删除动作本身
+        在删除完成后落审计（新记录保留删除痕迹）。"""
+        try:
+            data = await request.json()
+        except Exception:
+            return {"error": "请求体不是合法 JSON"}
+        if data.get("all"):
+            where, args = _audit_where(data.get("days", 7), data.get("cat", ""),
+                                       data.get("kw", ""))
+            deleted = db.conn.execute(
+                f"DELETE FROM audit_logs WHERE {where}", args).rowcount
+            db.conn.commit()
+            db.audit("ui", "audit_bulk_delete", "all",
+                     f"deleted={deleted} days={data.get('days', 7)} "
+                     f"cat={data.get('cat', '')} kw={data.get('kw', '')}")
+            return {"deleted": deleted}
+        log_ids = sorted({_int(x, 0) for x in (data.get("log_ids") or [])
+                          if _int(x, 0) > 0})[:500]
+        if not log_ids:
+            return {"error": "未提供要删除的 log_ids"}
+        ph = ",".join("?" for _ in log_ids)
+        deleted = db.conn.execute(
+            f"DELETE FROM audit_logs WHERE log_id IN ({ph})", log_ids).rowcount
+        db.conn.commit()
+        db.audit("ui", "audit_bulk_delete", "selected", f"deleted={deleted}")
+        return {"deleted": deleted}
 
     @app.get("/storage", response_class=HTMLResponse)
     def storage_page():
