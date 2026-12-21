@@ -61,7 +61,8 @@ def main():
 
     # ---------- 3. 三页接线（源码断言） ----------
     check("导航含 Skill 名单入口", "<a href=\"/skills\">Skill 名单</a>" in SRC_WEB)
-    check("/history 接入统一分页", '_pager("/history"' in SRC_WEB and "per: int = 50" in SRC_WEB)
+    check("/history 接入统一分页", '_pager("/history"' in SRC_WEB
+          and 'per: str = "50"' in SRC_WEB)
     check("/alerts 消息清单接入统一分页",
           '_pager("/alerts"' in SRC_WEB and "page_field=\"msg_page\"" in SRC_WEB
           and "msg_per" in SRC_WEB)

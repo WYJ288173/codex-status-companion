@@ -130,7 +130,8 @@ def collect(db, cfg, source="", itype="", state="", kw="", days=3, limit=2000):
     source: ""/private/group/at_me/alert（group=钉群=at_me+alert，与 private
     构成消息中枢两大分类；at_me/alert 为兼容旧链接的子集筛选）；
     itype: ""/consult/execute；state: 状态分组
-    ""/pending/reply/auth/done/ignored；kw 关键词；days 时间窗（0=全部 30 天）。
+    ""/pending/reply/auth/done/ignored；kw 关键词（模糊匹配正文/群名/发送人/
+    报警 summary/咨询问题，大小写不敏感）；days 时间窗（0=全部 30 天）。
     窗口与排序均按消息主时间 eff_time_of（预警时间→钉群消息时间→采集时间）：
     dws 延迟回填的老消息不再占据近期窗口（用户指令：仅展示最近 3 天、
     按最新时间倒序）；机器人播报私聊（报警助手等）不属于待处理消息，全视图排除。
@@ -142,9 +143,6 @@ def collect(db, cfg, source="", itype="", state="", kw="", days=3, limit=2000):
            "r.engine, r.error_msg FROM messages m LEFT JOIN runs r ON m.run_id=r.run_id "
            "WHERE m.received_at >= ?")
     args = [cutoff]
-    if kw:
-        sql += " AND m.source_text LIKE ?"
-        args.append(f"%{kw}%")
     if source == "private":
         sql += " AND m.conversation_type='private'"
     bots = [f"私聊:{b}" for b in private_bot_senders(cfg)]
@@ -194,6 +192,13 @@ def collect(db, cfg, source="", itype="", state="", kw="", days=3, limit=2000):
             continue
         if state and STATE_META[m_state][2] != state:
             continue
+        if kw:
+            hay = " ".join(filter(None, [
+                r["source_text"] or "", r["group_name"] or "", r["sender"] or "",
+                " ".join(a.get("summary") or "" for a in alert_rows),
+                (intent or {}).get("ask") or ""])).lower()
+            if kw.lower() not in hay:
+                continue
         wr = _latest(wrs.get(rid, []))
         why = ""
         if m_state == "needs_human":
@@ -409,8 +414,8 @@ def private_sessions(db, cfg, kw="", days=30, limit=50, offset=0):
     where = "m.conversation_type='private'"
     args = []
     if kw:
-        where += " AND m.source_text LIKE ?"
-        args.append(f"%{kw}%")
+        where += " AND (m.source_text LIKE ? OR m.group_name LIKE ?)"
+        args.extend([f"%{kw}%", f"%{kw}%"])
     if days in (1, 3, 7, 30):
         where += " AND m.received_at >= ?"
         args.append((_dt.now(_CST) - _td(days=days)).isoformat(timespec="seconds"))

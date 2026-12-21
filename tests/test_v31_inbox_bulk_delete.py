@@ -81,12 +81,14 @@ async def main():
     seed("v31-p2", "私聊:张三", "闲聊一条", None, conv="private", sender="张三")
     for rid in ("v31-r-shared", "v31-r-solo", "v31-r-pv"):
         db.insert("alerts", alert_id=f"al-{rid}", run_id=rid, source_group="g",
-                  severity="WARN", summary="s", status="pending", created_at=now())
+                  severity="WARN", summary="改签验价失败", status="pending",
+                  created_at=now())
         db.insert("auth_exec", entry_id="e1", run_id=rid, action_type="message_write",
                   matched=1, exec_result="pending_reply", ts=now())
     db.conn.commit()
 
     # ---------- 1. 页面渲染：checkbox 与工具条 ----------
+    from localagent import inbox as ib
     from localagent import webapp
     w = webapp.build_app(app)
     import inspect
@@ -100,14 +102,70 @@ async def main():
 
     h = html_of("/inbox", source="group")
     check("钉群消息卡片渲染批量删除 checkbox（class=sel）",
-          "class='sel'" in h and f"value='{_u.quote('v31-m1')}'" in h, h[:0])
+          "class='sel'" in h and f"value='{_u.quote('v31-m1')}'" in h)
     check("钉群消息视图含全选/删除选中工具条与 JS",
           "全选本页" in h and "inboxBulkDelete()" in h and "/api/inbox/bulk_delete" in h)
+    check("勾选跨页持久化（localStorage + 逐项 onchange 跟踪）",
+          "inboxBulkMsgIds" in h and "localStorage" in h
+          and "onchange='inboxTrack(this)'" in h and "清空选择" in h)
+    check("钉群下拉筛选渲染群选项", "name='group'" in h and "底座测试群" in h
+          and "审计群" in h)
+    h_f = html_of("/inbox", source="group", group="审计群")
+    check("群筛选精确过滤（仅该群消息）", "报警C" in h_f and "报警A" not in h_f)
     h = html_of("/inbox", source="private")
     check("私聊会话卡片渲染 checkbox（会话名 URL-quote 编码）",
           "class='sel'" in h and f"value='{_u.quote('私聊:张三')}'" in h)
     check("私聊视图含删除选中会话按钮与 JS",
           "删除选中会话" in h and "pvtBulkDelete()" in h and "/api/inbox/bulk_delete" in h)
+    check("私聊勾选跨页持久化（会话 key + 清空选择）",
+          "inboxBulkSessions" in h and "pvtSelClear()" in h)
+    check("私聊视图渲染模糊筛选表单",
+          "按人名/消息内容模糊筛选" in h and "name='kw'" in h)
+
+    # ---------- 1b. kw 模糊筛选：正文/群名/发送人/报警 summary ----------
+    its, _t = ib.collect(db, app.cfg, source="group", kw="验价")
+    check("kw 模糊匹配报警 summary（消息正文不含关键词）",
+          {it["msg"]["msg_id"] for it in its} == {"v31-m1", "v31-m2", "v31-m3"},
+          str([it["msg"]["msg_id"] for it in its]))
+    its, _t = ib.collect(db, app.cfg, source="group", kw="审计群")
+    check("kw 模糊匹配群名", [it["msg"]["msg_id"] for it in its] == ["v31-m3"])
+    its, _t = ib.collect(db, app.cfg, kw="张三")
+    check("kw 模糊匹配发送人（私聊消息）",
+          {it["msg"]["msg_id"] for it in its} == {"v31-p1", "v31-p2"})
+    rows, total_s, *_rest = ib.private_sessions(db, app.cfg, kw="闲聊")
+    check("私聊 kw 匹配人名或消息内容（会话级）",
+          [r["sess"] for r in rows] == ["私聊:张三"])
+
+    # ---------- 1c. 跳页容错：空串/非数字参数不再 422 ----------
+    h = html_of("/inbox", source="group", page_n="", days="", per="")
+    check("消息中枢跳页空参/非数字容错（回退默认值）",
+          "消息中枢" in h and "当前筛选条件下没有消息" not in h)
+    h = html_of("/history", days="abc", page_n="", per="")
+    check("历史记录跳页空参/非数字容错", "历史工作记录" in h)
+
+    # ---------- 1d. 全部勾选 ids 端点（跨页全选数据源） ----------
+    j = routes["/api/inbox/ids"].endpoint(source="group", group="审计群")
+    check("inbox ids 按群筛选返回 URL-quote 后 msg_id",
+          j["msg_ids"] == [_u.quote("v31-m3")] and j["total"] == 1, str(j))
+    j = routes["/api/inbox/ids"].endpoint(source="private")
+    check("inbox ids 私聊维度返回会话", j["sessions"] == [_u.quote("私聊:张三")], str(j))
+    j = routes["/api/history/ids"].endpoint(days="7")
+    check("history ids 返回当前窗口全部 run",
+          set(j["run_ids"]) == {"v31-r-shared", "v31-r-solo", "v31-r-live", "v31-r-pv"}
+          and j["total"] == 4, str(j))
+    j = routes["/api/history/ids"].endpoint(days="7", trigger="dingtalk_private")
+    check("history ids 支持触发类型筛选", j["run_ids"] == ["v31-r-pv"], str(j))
+
+    # ---------- 1e. 历史记录页面：勾选 + 跨页 + 全部勾选 ----------
+    h = html_of("/history", days="7")
+    check("历史记录渲染 run 勾选框与删除工具条",
+          "class='sel'" in h and "histBulkDelete()" in h
+          and "全部勾选（跨页，按当前筛选）" in h)
+    check("历史记录勾选跨页持久化与全选数据源",
+          "historyBulkRunIds" in h and "histSelAllIds()" in h
+          and "/api/history/ids" in h)
+    check("消息中枢全部勾选按钮", "inboxSelAllIds()" in html_of("/inbox", source="group"))
+    check("私聊全部勾选按钮", "pvtSelAllIds()" in html_of("/inbox", source="private"))
 
     # ---------- 2. API：删聚合批一条 → run 保留 ----------
     api = routes["/api/inbox/bulk_delete"].endpoint
@@ -152,9 +210,21 @@ async def main():
     j = await api(FakeReq({}))
     check("空参数报错", bool(j.get("error")), str(j))
 
+    # ---------- 6b. 历史记录批量删除（run_ids 整删） ----------
+    j = await api(FakeReq({"run_ids": ["v31-r-solo"]}))
+    check("run_ids 整删 run 及其消息/报警",
+          j.get("runs") == 1 and j.get("messages") == 1 and j.get("alerts") == 1
+          and j.get("skipped_running") == 0
+          and db.one("SELECT 1 FROM runs WHERE run_id='v31-r-solo'") is None
+          and db.one("SELECT 1 FROM messages WHERE msg_id='v31-m3'") is None)
+    j = await api(FakeReq({"run_ids": ["v31-r-live"]}))
+    check("运行中 run 跳过并计数 skipped_running",
+          j.get("skipped_running") == 1 and j.get("runs") == 0
+          and db.one("SELECT 1 FROM runs WHERE run_id='v31-r-live'") is not None)
+
     # ---------- 7. 审计落库 ----------
     n = db.q("SELECT COUNT(*) c FROM audit_logs WHERE action='inbox_bulk_delete'")
-    check("批量删除动作全部落审计（4 次成功删除）", n[0]["c"] == 4, str(dict(n[0])))
+    check("批量删除动作全部落审计（6 次成功调用）", n[0]["c"] == 6, str(dict(n[0])))
 
     print(f"\nOK {sum(1 for _, ok in PASS if ok)}/{len(PASS)} 项全部通过")
     return 0

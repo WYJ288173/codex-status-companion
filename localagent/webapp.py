@@ -198,6 +198,15 @@ def _private_status_map(db, cfg, run_ids):
     return out
 
 
+def _int(v, default):
+    """跳页等表单提交的数字参数容错解析：空串/非数字回退默认值，
+    避免空输入点「跳页」直接 422。"""
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return default
+
+
 def _pager(path, params, total, per, page_n, page_field="page_n", per_field="per",
            per_choices=(20, 50, 100)):
     """统一分页组件（PRD V5 #3）：页码条 + 跳页 + 每页条数，筛选参数完整透传。
@@ -378,14 +387,17 @@ await fetch('/api/settings/engine_fallback_toggle',{{method:'POST'}}).then(()=>l
         return page(body, pending or "")
 
     @app.get("/history", response_class=HTMLResponse)
-    def history(days: int = 1, trigger: str = "", status_f: str = "", source: str = "",
-                show_test: int = 0, page_n: int = 1, per: int = 50):
+    def history(days: str = "1", trigger: str = "", status_f: str = "", source: str = "",
+                show_test: str = "0", page_n: str = "1", per: str = "50"):
         from datetime import datetime, timedelta
         from .dingtalk import CST
-        days = min(days, 30)
+        days = min(_int(days, 1), 30)
+        show_test = _int(show_test, 0)
+        page_n = _int(page_n, 1)
+        per = _int(per, 50)
         per = per if per in (20, 50, 100) else 50
         cutoff = (datetime.now(CST) - timedelta(days=days)).isoformat(timespec="seconds")
-        sql = ("SELECT r.* FROM runs r LEFT JOIN messages m ON r.run_id=m.run_id "
+        sql = ("SELECT DISTINCT r.* FROM runs r LEFT JOIN messages m ON r.run_id=m.run_id "
                f"WHERE r.started_at >= ? AND ({TEST_FILTER} OR ?)")
         args = [cutoff, show_test]
         if trigger:
@@ -411,6 +423,17 @@ await fetch('/api/settings/engine_fallback_toggle',{{method:'POST'}}).then(()=>l
                  f"来源 <input name='source' value='{source}' placeholder='群名/来源'> "
                  f"<label><input type='checkbox' name='show_test' value='1' {'checked' if show_test else ''}> 含测试注入</label> "
                  f"<button class='gray'>筛选</button></form>")
+        body += ("<div style='margin:8px 0;display:flex;gap:10px;align-items:center;"
+                 "font-size:12px;flex-wrap:wrap'>"
+                 "<button class='gray' style='font-size:11px;padding:2px 8px' "
+                 "onclick='histSelAllIds()'>全部勾选（跨页，按当前筛选）</button>"
+                 "<button class='gray' style='font-size:11px;padding:2px 8px' "
+                 "onclick='histBulkDelete()'>删除选中</button>"
+                 "<span id='histSelCount' style='color:#38bdf8'></span>"
+                 "<button class='gray' style='font-size:11px;padding:2px 8px' "
+                 "onclick='histSelClear()'>清空选择</button>"
+                 "<span style='color:#9fb3c0'>勾选跨页/跨筛选累计；删除 run 及其"
+                 "消息/报警/证据/待回复草稿，不可恢复</span></div>")
         body += ("<script>async function rerun(run){"
                  "if(!confirm('引擎资源不可用，按原始报警内容重跑分析？将自动按模型降级链选择可用模型。'))return;"
                  "const r=await fetch('/api/rerun/'+run,{method:'POST'});const j=await r.json();"
@@ -419,7 +442,54 @@ await fetch('/api/settings/engine_fallback_toggle',{{method:'POST'}}).then(()=>l
                  "const r=await fetch('/api/reanalyze/'+run,{method:'POST',headers:{'Content-Type':'application/json'},"
                  "body:JSON.stringify({note:'失败重试'})});const j=await r.json();"
                  "alert(j.new_run?('已触发重新分析：'+j.new_run):('失败：'+(j.error||'')));location.reload()}</script>")
-        body += "<table><tr><th>run</th><th>触发</th><th>来源</th><th>状态</th><th>引擎</th><th>开始</th><th>报告</th><th>操作</th></tr>"
+        body += """<script>
+const HIST_KEY='historyBulkRunIds';
+const histLoad=()=>{try{return JSON.parse(localStorage.getItem(HIST_KEY))||[]}catch(e){return[]}};
+const histSave=a=>localStorage.setItem(HIST_KEY,JSON.stringify(a));
+function histSelUI(){const s=histLoad();
+const all=[...document.querySelectorAll('.sel')];
+all.forEach(x=>{if(s.includes(x.value))x.checked=true});
+const el=document.getElementById('histSelCount');
+if(el)el.textContent=s.length?('已选 '+s.length+' 条（跨页累计）'):''}
+function histTrack(cb){let s=histLoad();
+if(cb.checked){if(!s.includes(cb.value))s.push(cb.value)}
+else{s=s.filter(x=>x!==cb.value)}
+histSave(s);histSelUI()}
+function histSelPage(cb){let s=histLoad();
+document.querySelectorAll('.sel').forEach(x=>{
+if(cb.checked){if(!s.includes(x.value))s.push(x.value)}
+else{s=s.filter(v=>v!==x.value)}
+x.checked=cb.checked});
+histSave(s);histSelUI()}
+function histSelClear(){histSave([]);
+document.querySelectorAll('.sel').forEach(x=>x.checked=false);histSelUI()}
+async function histSelAllIds(){try{
+const r=await fetch('/api/history/ids'+location.search);
+const j=await r.json();if(j.error)throw new Error(j.error);
+histSave(j.run_ids||[]);histSelUI();
+alert('已勾选当前筛选下全部 '+(j.run_ids||[]).length+' 条（共 '+j.total+' 条，跨页累计）')
+}catch(e){alert('全部勾选失败：'+e.message)}}
+async function histBulkDelete(){const ids=histLoad();
+if(!ids.length){alert('请先勾选要删除的 run');return}
+if(!confirm('删除已选的 '+ids.length+' 个分析 run（跨页/跨筛选累计）？'
++'其消息/报警/证据/待回复草稿将一并删除，不可恢复。'))return;
+let del=0,msgs=0,skip=0,err=null;
+for(let i=0;i<ids.length;i+=400){try{
+const r=await fetch('/api/inbox/bulk_delete',{method:'POST',
+headers:{'Content-Type':'application/json'},
+body:JSON.stringify({run_ids:ids.slice(i,i+400)})});
+const j=await r.json();if(j.error)throw new Error(j.error);
+del+=j.runs;msgs+=j.messages;skip+=(j.skipped_running||0)
+}catch(e){err=e;break}}
+if(err){alert('部分删除失败：'+err.message+'（已删 '+del+' 个 run），选择已保留可重试');return}
+histSave([]);alert('已删除 '+del+' 个 run、'+msgs+' 条消息'
++(skip?('，'+skip+' 个运行中 run 已跳过'):''));location.reload()}
+histSelUI();
+</script>"""
+        body += ("<table><tr><th><input type='checkbox' id='histAllPage' "
+                 "onchange='histSelPage(this)' title='全选本页'></th><th>run</th>"
+                 "<th>触发</th><th>来源</th><th>状态</th><th>引擎</th><th>开始</th>"
+                 "<th>报告</th><th>操作</th></tr>")
         for r in rows:
             if r["status"] == "engine_unavailable":
                 op = f"<button onclick=\"rerun('{r['run_id']}')\">重跑</button>"
@@ -427,7 +497,9 @@ await fetch('/api/settings/engine_fallback_toggle',{{method:'POST'}}).then(()=>l
                 op = f"<button class='gray' onclick=\"retry('{r['run_id']}')\">重试</button>"
             else:
                 op = "-"
-            body += (f"<tr><td><a style='color:#7ee7b0' href='/history/{r['run_id']}'>{r['run_id']}</a></td>"
+            body += (f"<tr><td><input type='checkbox' class='sel' value='{r['run_id']}' "
+                     f"onchange='histTrack(this)' title='勾选以批量删除（跨页累计）'></td>"
+                     f"<td><a style='color:#7ee7b0' href='/history/{r['run_id']}'>{r['run_id']}</a></td>"
                      f"<td>{r['trigger_type']}</td><td>{r['source']}</td><td>{r['status']}</td>"
                      f"<td>{r['engine'] or '-'}</td><td>{r['started_at']}</td>"
                      f"<td>{r['report_path'] or '-'}</td><td>{op}</td></tr>")
@@ -1301,7 +1373,8 @@ window.addEventListener('load',watchExecuting)
 
     @app.get("/inbox", response_class=HTMLResponse)
     def inbox_hub(source: str = "", itype: str = "", state: str = "", kw: str = "",
-                  days: int = 3, page_n: int = 1, per: int = 20):
+                  days: str = "3", page_n: str = "1", per: str = "20",
+                  group: str = ""):
         """统一收件箱（D6 设计 §5.1）：消息中枢两大分类——钉群消息（@我+报警群，
         消息维度）/ 私聊消息（一对一单聊，会话维度聚合）。@我群消息不进任何
         私聊视图（V28 边界修正）。动作仍留在旧页（Phase 3 才迁移）。"""
@@ -1309,6 +1382,10 @@ window.addEventListener('load',watchExecuting)
         from . import render as rdr
         import urllib.parse as _u
         _u_quote = _u.quote
+        days = _int(days, 3)
+        days = days if days in (1, 3, 7, 30) else 3
+        page_n = _int(page_n, 1)
+        per = _int(per, 20)
         if source not in ("private", "group", "at_me", "alert"):
             source = ""
         if itype not in ("consult", "execute"):
@@ -1343,8 +1420,8 @@ window.addEventListener('load',watchExecuting)
                     f"onclick=\"location.href='/private/conv?sess={_u_quote(sess)}'\">"
                     f"<div style='display:flex;gap:10px;align-items:center;flex-wrap:wrap'>"
                     f"<input type='checkbox' class='sel' value='{_u_quote(sess)}' "
-                    f"onclick=\"event.stopPropagation()\" "
-                    f"style='accent-color:#7c3aed' title='勾选以批量删除'>"
+                    f"onclick=\"event.stopPropagation()\" onchange='pvtTrack(this)' "
+                    f"style='accent-color:#7c3aed' title='勾选以批量删除（跨页累计）'>"
                     f"<span style='background:#7c3aed;border-radius:4px;padding:1px 8px'>私聊</span>"
                     f"<b style='font-size:14px'>{rdr.esc(name)}</b>"
                     f"<span style='color:#9fb3c0;font-size:12px'>{s['msg_cnt']} 条 · "
@@ -1367,10 +1444,16 @@ window.addEventListener('load',watchExecuting)
                     + f"<p><button class='gray' onclick=\"pvtCleanup()\">清理过期未采纳"
                       f"（忽略/超期 &gt;{ign_days} 天，已回复保留 {rep_days} 天）</button>"
                       " · <label style='cursor:pointer;font-size:12px'>"
-                      "<input type='checkbox' onclick='pvtSelAll(this)'>全选本页</label> "
-                      "<button onclick='pvtBulkDelete()'>删除选中会话</button>"
-                      "<span style='color:#9fb3c0;font-size:12px'>（会话全部消息及关联"
-                      "分析/待回复草稿一并删除，不可恢复）</span></p>")
+                      "<input type='checkbox' id='pvtAllPage' onchange='pvtSelPage(this)'>"
+                      "全选本页</label> "
+                      "<button class='gray' style='font-size:11px;padding:2px 8px' "
+                      "onclick='pvtSelAllIds()'>全部勾选（跨页）</button> "
+                      "<button onclick='pvtBulkDelete()'>删除选中会话</button> "
+                      "<span id='pvtSelCount' style='color:#a78bfa'></span>"
+                      "<button class='gray' style='font-size:11px;padding:2px 8px' "
+                      "onclick='pvtSelClear()'>清空选择</button>"
+                      "<span style='color:#9fb3c0;font-size:12px'>（勾选跨页累计；"
+                      "会话全部消息及关联分析/待回复草稿一并删除，不可恢复）</span></p>")
             js = """<script>
 async function pvtToggle(){try{
 const r=await fetch('/api/settings/private_collect_toggle',{method:'POST'});
@@ -1386,19 +1469,58 @@ if(!confirm('清理过期未采纳数据：忽略/超期草稿 '+j.stale_runs+' 
 r=await fetch('/api/private/cleanup',{method:'POST'});j=await r.json();
 if(j.error)throw new Error(j.error);alert('已清理 '+(j.messages)+' 条消息');location.reload();
 }catch(e){alert('清理失败：'+e.message)}}
-function pvtSelAll(cb){document.querySelectorAll('.sel').forEach(x=>x.checked=cb.checked)}
-async function pvtBulkDelete(){try{
-const ss=[...document.querySelectorAll('.sel:checked')].map(x=>x.value);
-if(!ss.length){alert('请先勾选要删除的会话');return}
-if(!confirm('删除选中的 '+ss.length+' 个私聊会话？会话内全部消息及关联分析 run、'
-+'待回复草稿将一并删除，不可恢复。'))return;
-const r=await fetch('/api/inbox/bulk_delete',{method:'POST',
-headers:{'Content-Type':'application/json'},body:JSON.stringify({sessions:ss})});
+const PVT_KEY='inboxBulkSessions';
+const pvtLoad=()=>{try{return JSON.parse(localStorage.getItem(PVT_KEY))||[]}catch(e){return[]}};
+const pvtSave=a=>localStorage.setItem(PVT_KEY,JSON.stringify(a));
+function pvtSelUI(){const s=pvtLoad();
+const all=[...document.querySelectorAll('.sel')];
+all.forEach(x=>{if(s.includes(x.value))x.checked=true});
+const pg=document.getElementById('pvtAllPage');
+if(pg)pg.checked=all.length>0&&all.every(x=>x.checked);
+const el=document.getElementById('pvtSelCount');
+if(el)el.textContent=s.length?('已选 '+s.length+' 个会话（跨页累计）'):''}
+function pvtTrack(cb){let s=pvtLoad();
+if(cb.checked){if(!s.includes(cb.value))s.push(cb.value)}
+else{s=s.filter(x=>x!==cb.value)}
+pvtSave(s);pvtSelUI()}
+function pvtSelPage(cb){let s=pvtLoad();
+document.querySelectorAll('.sel').forEach(x=>{
+if(cb.checked){if(!s.includes(x.value))s.push(x.value)}
+else{s=s.filter(v=>v!==x.value)}
+x.checked=cb.checked});
+pvtSave(s);pvtSelUI()}
+function pvtSelClear(){pvtSave([]);
+document.querySelectorAll('.sel').forEach(x=>x.checked=false);
+const pg=document.getElementById('pvtAllPage');if(pg)pg.checked=false;pvtSelUI()}
+async function pvtSelAllIds(){try{
+const r=await fetch('/api/inbox/ids'+location.search);
 const j=await r.json();if(j.error)throw new Error(j.error);
-alert('已删除 '+j.messages+' 条消息'+(j.runs?('，含 '+j.runs+' 个分析 run'):''));location.reload();
-}catch(e){alert('删除失败：'+e.message)}}
+pvtSave(j.sessions||[]);pvtSelUI();
+alert('已勾选当前筛选下全部 '+(j.sessions||[]).length+' 个会话（共 '+j.total+' 个，跨页累计）')
+}catch(e){alert('全部勾选失败：'+e.message)}}
+async function pvtBulkDelete(){const ss=pvtLoad();
+if(!ss.length){alert('请先勾选要删除的会话');return}
+if(!confirm('删除已选的 '+ss.length+' 个私聊会话（跨页累计）？会话内全部消息及'
++'关联分析 run、待回复草稿将一并删除，不可恢复。'))return;
+let msgs=0,runs=0,err=null;
+for(let i=0;i<ss.length;i+=400){try{
+const r=await fetch('/api/inbox/bulk_delete',{method:'POST',
+headers:{'Content-Type':'application/json'},
+body:JSON.stringify({sessions:ss.slice(i,i+400)})});
+const j=await r.json();if(j.error)throw new Error(j.error);
+msgs+=j.messages;runs+=j.runs}catch(e){err=e;break}}
+if(err){alert('部分删除失败：'+err.message+'（已删 '+msgs+' 条消息），选择已保留可重试');return}
+pvtSave([]);alert('已删除 '+msgs+' 条消息'+(runs?('，含 '+runs+' 个分析 run'):''));location.reload()}
+pvtSelUI();
 </script>"""
-            body = head + _pager("/inbox", {"source": "private", "kw": kw, "days": days},
+            pvt_flt = ("<form method='get' action='/inbox' style='display:flex;gap:8px;"
+                       "align-items:center;font-size:12px;margin:6px 0'>"
+                       "<input type='hidden' name='source' value='private'>"
+                       "<input name='kw' style='width:200px' "
+                       "placeholder='按人名/消息内容模糊筛选' value='" + rdr.esc(kw) + "'>"
+                       "<button class='gray' style='font-size:11px;padding:2px 8px'>筛选</button>"
+                       "</form>")
+            body = head + pvt_flt + _pager("/inbox", {"source": "private", "kw": kw, "days": days},
                                   total, per, page_n) + (
                 cards or "<p style='color:#9fb3c0'>暂无私聊会话。</p>") + js
             return page(body)
@@ -1406,6 +1528,17 @@ alert('已删除 '+j.messages+' 条消息'+(j.runs?('，含 '+j.runs+' 个分析
         # ---------- 全部 / 钉群分类：消息维度列表 ----------
         items, total = ib.collect(db, app_ctx.cfg, source=source, itype=itype,
                                   state=state, kw=kw, days=days)
+        # 群/会话筛选（钉群下拉）：选项取当前其余筛选结果中的去重会话名，
+        # 选中后精确匹配 group_name
+        group_opts, _seen = [], set()
+        for it in items:
+            gn = it["msg"]["group_name"]
+            if gn not in _seen:
+                _seen.add(gn)
+                group_opts.append(gn)
+        if group:
+            items = [it for it in items if it["msg"]["group_name"] == group]
+            total = len(items)
         counts = ib.state_counts(items)
         per = per if per in (20, 50, 100) else 20
         pages = max(1, (total + per - 1) // per)
@@ -1417,6 +1550,11 @@ alert('已删除 '+j.messages+' 条消息'+(j.runs?('，含 '+j.runs+' 个分析
             return f"<option value='{val}'{sel}>{label}</option>"
 
         tabs = _inbox_tabs(source)
+        gopts = ("<select name='group'>" + opt("", group, "群/会话·全部")
+                 + "".join(f"<option value='{rdr.esc(g)}'"
+                           + (" selected" if g == group else "") + ">"
+                           + rdr.esc(g) + "</option>" for g in group_opts)
+                 + "</select>")
         flt = ("<form method='get' action='/inbox' style='display:flex;gap:8px;"
                "flex-wrap:wrap;align-items:center;font-size:12px'>"
                "<input type='hidden' name='source' value='" + rdr.esc(source) + "'>"
@@ -1424,6 +1562,7 @@ alert('已删除 '+j.messages+' 条消息'+(j.runs?('，含 '+j.runs+' 个分析
                + opt("group", source, "钉群（@我+报警）")
                + opt("private", source, "私聊（一对一）")
                + opt("at_me", source, "钉群·仅@我") + opt("alert", source, "钉群·仅报警") + "</select>"
+               + gopts +
                "<select name='itype'>" + opt("", itype, "类型·全部")
                + opt("consult", itype, "咨询") + opt("execute", itype, "执行") + "</select>"
                "<select name='state'>" + opt("", state, "状态·全部")
@@ -1496,7 +1635,8 @@ alert('已删除 '+j.messages+' 条消息'+(j.runs?('，含 '+j.runs+' 个分析
                 f"<div style='display:flex;gap:10px;flex-wrap:wrap;align-items:center;"
                 f"font-size:12px'>"
                 f"<input type='checkbox' class='sel' value='{_u_quote(m['msg_id'])}' "
-                f"style='accent-color:#38bdf8' title='勾选以批量删除'>"
+                f"onchange='inboxTrack(this)' style='accent-color:#38bdf8' "
+                f"title='勾选以批量删除（跨页累计）'>"
                 f"{src_badge}<span style='color:#e6edf3'>{src_txt}</span>"
                 f"<span class='{it['state_cls']}' style='font-weight:bold'>"
                 f"{it['state_label']}</span>{intent_html}{sev}"
@@ -1516,27 +1656,65 @@ alert('已删除 '+j.messages+' 条消息'+(j.runs?('，含 '+j.runs+' 个分析
         bulk_bar = ("<div style='margin:8px 0;display:flex;gap:10px;align-items:center;"
                     "font-size:12px;flex-wrap:wrap'>"
                     "<label style='cursor:pointer'><input type='checkbox' "
-                    "onclick='inboxSelAll(this)'>全选本页</label>"
+                    "id='selAllPage' onchange='inboxSelPage(this)'>全选本页</label>"
+                    "<button class='gray' style='font-size:11px;padding:2px 8px' "
+                    "onclick='inboxSelAllIds()'>全部勾选（跨页，按当前筛选）</button>"
                     "<button class='gray' style='font-size:11px;padding:2px 8px' "
                     "onclick='inboxBulkDelete()'>删除选中</button>"
-                    "<span style='color:#9fb3c0'>勾选后批量删除（关联分析 run 与"
-                    "待回复草稿一并删除，不可恢复）</span></div>")
+                    "<span id='selCount' style='color:#38bdf8'></span>"
+                    "<button class='gray' style='font-size:11px;padding:2px 8px' "
+                    "onclick='inboxSelClear()'>清空选择</button>"
+                    "<span style='color:#9fb3c0'>勾选跨页/跨筛选累计，删除时一并提交</span>"
+                    "</div>")
         bulk_js = """<script>
-function inboxSelAll(cb){document.querySelectorAll('.sel').forEach(x=>x.checked=cb.checked)}
-async function inboxBulkDelete(){try{
-const ids=[...document.querySelectorAll('.sel:checked')].map(x=>x.value);
-if(!ids.length){alert('请先勾选要删除的消息');return}
-if(!confirm('删除选中的 '+ids.length+' 条消息？关联的分析 run 与待回复草稿'
-+'将一并删除，不可恢复。'))return;
-const r=await fetch('/api/inbox/bulk_delete',{method:'POST',
-headers:{'Content-Type':'application/json'},body:JSON.stringify({msg_ids:ids})});
+const SEL_KEY='inboxBulkMsgIds';
+const selLoad=()=>{try{return JSON.parse(localStorage.getItem(SEL_KEY))||[]}catch(e){return[]}};
+const selSave=a=>localStorage.setItem(SEL_KEY,JSON.stringify(a));
+function inboxSelUI(){const s=selLoad();
+const all=[...document.querySelectorAll('.sel')];
+all.forEach(x=>{if(s.includes(x.value))x.checked=true});
+const pg=document.getElementById('selAllPage');
+if(pg)pg.checked=all.length>0&&all.every(x=>x.checked);
+const el=document.getElementById('selCount');
+if(el)el.textContent=s.length?('已选 '+s.length+' 条（跨页累计）'):''}
+function inboxTrack(cb){let s=selLoad();
+if(cb.checked){if(!s.includes(cb.value))s.push(cb.value)}
+else{s=s.filter(x=>x!==cb.value)}
+selSave(s);inboxSelUI()}
+function inboxSelPage(cb){let s=selLoad();
+document.querySelectorAll('.sel').forEach(x=>{
+if(cb.checked){if(!s.includes(x.value))s.push(x.value)}
+else{s=s.filter(v=>v!==x.value)}
+x.checked=cb.checked});
+selSave(s);inboxSelUI()}
+function inboxSelClear(){selSave([]);
+document.querySelectorAll('.sel').forEach(x=>x.checked=false);
+const pg=document.getElementById('selAllPage');if(pg)pg.checked=false;inboxSelUI()}
+async function inboxSelAllIds(){try{
+const r=await fetch('/api/inbox/ids'+location.search);
 const j=await r.json();if(j.error)throw new Error(j.error);
-alert('已删除 '+j.messages+' 条消息'+(j.runs?('，含 '+j.runs+' 个分析 run'):''));location.reload();
-}catch(e){alert('删除失败：'+e.message)}}
+selSave(j.msg_ids||[]);inboxSelUI();
+alert('已勾选当前筛选下全部 '+(j.msg_ids||[]).length+' 条（共 '+j.total+' 条，跨页累计）')
+}catch(e){alert('全部勾选失败：'+e.message)}}
+async function inboxBulkDelete(){const ids=selLoad();
+if(!ids.length){alert('请先勾选要删除的消息');return}
+if(!confirm('删除已选的 '+ids.length+' 条消息（跨页/跨筛选累计）？'
++'关联的分析 run 与待回复草稿将一并删除，不可恢复。'))return;
+let msgs=0,runs=0,err=null;
+for(let i=0;i<ids.length;i+=400){try{
+const r=await fetch('/api/inbox/bulk_delete',{method:'POST',
+headers:{'Content-Type':'application/json'},
+body:JSON.stringify({msg_ids:ids.slice(i,i+400)})});
+const j=await r.json();if(j.error)throw new Error(j.error);
+msgs+=j.messages;runs+=j.runs}catch(e){err=e;break}}
+if(err){alert('部分删除失败：'+err.message+'（已删 '+msgs+' 条），选择已保留可重试');return}
+selSave([]);alert('已删除 '+msgs+' 条消息'+(runs?('，含 '+runs+' 个分析 run'):''));location.reload()}
+inboxSelUI();
 </script>"""
         body = ("<h2>消息中枢 · 统一收件箱</h2>" + tabs + flt + stat + bulk_bar
                 + _pager("/inbox", {"source": source, "itype": itype, "state": state,
-                                    "kw": kw, "days": days}, total, per, page_n)
+                                    "kw": kw, "days": days, "group": group},
+                         total, per, page_n)
                 + (cards or "<p style='color:#9fb3c0'>当前筛选条件下没有消息。</p>")
                 + bulk_js)
         return page(body)
@@ -1699,9 +1877,11 @@ alert('已删除 '+j.messages+' 条消息'+(j.runs?('，含 '+j.runs+' 个分析
         return page(head + orig + concl + chain_html + draft)
 
     @app.get("/replies", response_class=HTMLResponse)
-    def replies_workbench(page_n: int = 1, per: int = 20):
+    def replies_workbench(page_n: str = "1", per: str = "20"):
         """待回复工作台：统一展示钉群/@我/私聊/审计播报/高风险拦截的待确认回复草稿。"""
         from . import render as rdr
+        page_n = _int(page_n, 1)
+        per = _int(per, 20)
         pending_total = db.one("SELECT COUNT(*) c FROM auth_exec WHERE exec_result='pending_reply'")["c"]
         per = per if per in (20, 50, 100) else 20
         rows = db.q("SELECT ae.id, ae.run_id, ae.ts, ae.reject_reason, ae.payload, "
@@ -1799,10 +1979,12 @@ alert(j.result||j.error||'已发起');location.reload()}catch(e){alert('操作�
         return RedirectResponse("/inbox?source=private", status_code=307)
 
     @app.get("/private/conv", response_class=HTMLResponse)
-    def private_conv(sess: str = "", page_n: int = 1, per: int = 20):
+    def private_conv(sess: str = "", page_n: str = "1", per: str = "20"):
         """私聊会话详情（仅一对一单聊）：消息流 + 每条消息的分析结论（结论/依据/
         触发的 skill）+ 状态机。@我群消息归消息中枢·钉群分类，本页拒绝非私聊会话。"""
         from . import render as rdr
+        page_n = _int(page_n, 1)
+        per = _int(per, 20)
         if not sess:
             return page("<h2>私聊会话详情</h2><p class='err'>缺少会话参数。</p>")
         if not sess.startswith("私聊:"):
@@ -2003,9 +2185,10 @@ alert(j.error||('已发送 '+j.sent+'/'+j.total+' 条'));location.reload()}catch
 
     @app.post("/api/inbox/bulk_delete")
     async def inbox_bulk_delete_api(request: Request):
-        """消息中枢批量删除（UI 多选）：钉群消息按 msg_id、私聊按会话名整会话删除。
-        级联删除孤儿 run 及其 auth_exec/alerts/evidence/reports_meta（聚合批中仍有
-        消息引用的 run 保留；仍在运行的 run 跳过，等完成后再删）；
+        """消息中枢/历史记录批量删除（UI 多选，跨页累计）：
+        钉群消息按 msg_id、私聊按会话名整会话、历史记录按 run_id。
+        msg_ids/sessions 路径级联删除孤儿 run；run_ids 路径整 run 删除（连消息
+        /报警/证据/待回复草稿）；仍在运行的 run 跳过（skipped_running 计数）。
         dev_requests 与磁盘报告文件保留。会话参数仅接受 私聊: 前缀。"""
         import urllib.parse as _up
         try:
@@ -2017,10 +2200,11 @@ alert(j.error||('已发送 '+j.sent+'/'+j.total+' 条'));location.reload()}catch
         sessions = [s for s in sorted({unq(str(x)) for x in
                                        (data.get("sessions") or []) if x})
                     if s.startswith("私聊:")][:500]
-        if not msg_ids and not sessions:
-            return {"error": "未提供要删除的 msg_ids 或 sessions"}
+        run_sel = sorted({unq(str(x)) for x in (data.get("run_ids") or []) if x})[:500]
+        if not msg_ids and not sessions and not run_sel:
+            return {"error": "未提供要删除的 msg_ids / sessions / run_ids"}
         deleted = {"messages": 0, "runs": 0, "auth_exec": 0, "alerts": 0,
-                   "evidence": 0, "reports_meta": 0}
+                   "evidence": 0, "reports_meta": 0, "skipped_running": 0}
         run_ids = set()
         if msg_ids:
             ph = ",".join("?" for _ in msg_ids)
@@ -2050,10 +2234,76 @@ alert(j.error||('已发送 '+j.sent+'/'+j.total+' 条'));location.reload()}catch
                         f"DELETE FROM {table} WHERE run_id IN ({ph2})", orphans).rowcount
                 deleted["runs"] = db.conn.execute(
                     f"DELETE FROM runs WHERE run_id IN ({ph2})", orphans).rowcount
+        if run_sel:
+            ph = ",".join("?" for _ in run_sel)
+            existing = {r["run_id"] for r in db.q(
+                f"SELECT run_id FROM runs WHERE run_id IN ({ph})", *run_sel)}
+            live = ({r["run_id"] for r in db.q(
+                f"SELECT run_id FROM runs WHERE run_id IN ({ph}) "
+                "AND finished_at IS NULL", *run_sel)} if existing else set())
+            deleted["skipped_running"] = len(live)
+            targets = [rid for rid in run_sel if rid in existing and rid not in live]
+            if targets:
+                ph2 = ",".join("?" for _ in targets)
+                for table in ("auth_exec", "alerts", "evidence", "reports_meta"):
+                    deleted[table] += db.conn.execute(
+                        f"DELETE FROM {table} WHERE run_id IN ({ph2})", targets).rowcount
+                deleted["messages"] += db.conn.execute(
+                    f"DELETE FROM messages WHERE run_id IN ({ph2})", targets).rowcount
+                deleted["runs"] += db.conn.execute(
+                    f"DELETE FROM runs WHERE run_id IN ({ph2})", targets).rowcount
         db.conn.commit()
-        db.audit("ui", "inbox_bulk_delete", "private" if sessions else "messages",
+        db.audit("ui", "inbox_bulk_delete",
+                 "history" if run_sel else ("private" if sessions else "messages"),
                  json.dumps(deleted, ensure_ascii=False))
         return deleted
+
+    @app.get("/api/inbox/ids")
+    def inbox_bulk_ids_api(source: str = "", itype: str = "", state: str = "",
+                           kw: str = "", days: str = "3", group: str = ""):
+        """消息中枢「全部勾选（跨页）」：返回当前筛选下全部可勾选 id。
+        消息维度返回 URL-quote 后的 msg_id（与页面 checkbox value 编码一致）；
+        私聊维度返回 URL-quote 后的会话名。上限 5000。"""
+        import urllib.parse as _up
+        from . import inbox as ib
+        if source == "private":
+            rows, total, *_ = ib.private_sessions(db, app_ctx.cfg, kw=kw, days=0,
+                                                  limit=5000, offset=0)
+            return {"total": total, "sessions": [_up.quote(r["sess"]) for r in rows]}
+        days_v = _int(days, 3)
+        items, _t = ib.collect(db, app_ctx.cfg, source=source, itype=itype,
+                               state=state, kw=kw, days=days_v, limit=5000)
+        if group:
+            items = [it for it in items if it["msg"]["group_name"] == group]
+        return {"total": len(items),
+                "msg_ids": [_up.quote(it["msg"]["msg_id"]) for it in items]}
+
+    @app.get("/api/history/ids")
+    def history_bulk_ids_api(days: str = "1", trigger: str = "", status_f: str = "",
+                             source: str = "", show_test: str = "0"):
+        """历史记录「全部勾选（跨页）」：返回当前筛选下全部 run_id（原始值，
+        与页面 checkbox value 一致）。上限 5000。"""
+        from datetime import datetime, timedelta
+        from .dingtalk import CST
+        days_v = min(_int(days, 1), 30)
+        show_test_v = _int(show_test, 0)
+        cutoff = (datetime.now(CST) - timedelta(days=days_v)).isoformat(
+            timespec="seconds")
+        sql = ("SELECT DISTINCT r.* FROM runs r LEFT JOIN messages m ON r.run_id=m.run_id "
+               f"WHERE r.started_at >= ? AND ({TEST_FILTER} OR ?)")
+        args = [cutoff, show_test_v]
+        if trigger:
+            sql += " AND r.trigger_type=?"
+            args.append(trigger)
+        if status_f:
+            sql += " AND r.status=?"
+            args.append(status_f)
+        if source:
+            sql += " AND r.source LIKE ?"
+            args.append(f"%{source}%")
+        total = db.one(f"SELECT COUNT(*) c FROM ({sql})", *args)["c"]
+        rows = db.q(sql + " ORDER BY r.started_at DESC LIMIT 5000", *args)
+        return {"total": total, "run_ids": [r["run_id"] for r in rows]}
 
     # ---------- 开发集成 Phase 1（PRD V5 #2）：登记为 Aone 需求 ----------
     @app.get("/dev", response_class=HTMLResponse)
