@@ -160,7 +160,7 @@ async def main():
     def priv_dws(conv_sender_pairs):
         async def _fd(argv):
             return {"result": {"conversationMessagesList": [
-                {"openConversationId": f"cid-{s}", "messages": [
+                {"openConversationId": f"cid-{s}", "singleChat": True, "messages": [
                     {"openMessageId": f"v22-priv-{s}", "sender": s,
                      "senderOpenDingTalkId": f"uid-{s}", "content": "问一下改签规则",
                      "createTime": "2026-12-21 10:00:00"}]}
@@ -190,6 +190,40 @@ async def main():
     check("blocklist 精确排除联系人",
           [m["sender"] for m in cap3] == ["张三"] and len(cap3) == 1,
           str([m["sender"] for m in cap3]))
+
+    # ---------- 4b. 私聊采集只认一对一单聊（list-all 群聊会话丢弃） ----------
+    def mixed_dws():
+        async def _fd(argv):
+            return {"result": {"conversationMessagesList": [
+                {"openConversationId": "cid-grp", "singleChat": False,
+                 "title": "出海订单监控群", "messages": [
+                     {"openMessageId": "v22-grp-1", "sender": "机器猪",
+                      "senderOpenDingTalkId": "uid-robot", "content": "订单信息 A+ 香港",
+                      "createTime": "2026-12-21 10:00:00"}]},
+                {"openConversationId": "cid-own", "singleChat": True, "messages": [
+                    {"openMessageId": "v22-own-1", "sender": "王五",
+                     "senderOpenDingTalkId": "uid-w5", "content": "问一下改签规则",
+                     "createTime": "2026-12-21 10:00:00"}]},
+                {"openConversationId": "cid-nofield", "title": "缺字段会话", "messages": [
+                    {"openMessageId": "v22-nof-1", "sender": "赵六",
+                     "senderOpenDingTalkId": "uid-z6", "content": "问一下退票规则",
+                     "createTime": "2026-12-21 10:00:00"}]}]}}
+        return _fd
+
+    cap4 = []
+    d3 = DwsDingTalk(PCfg({"private_collect": True}), db, collector(cap4))
+    d3._dws = mixed_dws()
+    await d3._poll_private(_t, _t)
+    check("群聊会话（singleChat=False）不落地", [m["sender"] for m in cap4] == ["王五"],
+          str([m["sender"] for m in cap4]))
+    check("群聊丢弃拒因 not_configured（含标题与条数）", db.one(
+        "SELECT 1 FROM audit_logs WHERE action='msg_dropped_not_configured' "
+        "AND target='出海订单监控群' AND detail LIKE '%list-all 群聊会话未配置%'") is not None)
+    check("singleChat 缺字段按群聊严格丢弃", "赵六" not in [m["sender"] for m in cap4]
+          and db.one("SELECT 1 FROM audit_logs WHERE action='msg_dropped_not_configured' "
+                     "AND target='缺字段会话'") is not None)
+    check("一对一单聊正常采集", len(cap4) == 1 and cap4[0]["conv_type"] == "private"
+          and cap4[0]["group"] == "私聊:王五")
 
     # ---------- 5. /groups 页语义化展示 ----------
     import inspect

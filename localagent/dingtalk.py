@@ -54,6 +54,17 @@ class MockDingTalk:
         return True
 
 
+def _is_single_chat(conv):
+    """list-all 会话是否一对一单聊。singleChat 缺失/非真值一律按群聊处理
+    （用户要求：未配置采集的钉群不允许落地，宁可漏采不可误采）。"""
+    v = conv.get("singleChat")
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, str):
+        return v.strip().lower() == "true"
+    return False
+
+
 class DwsDingTalk:
     """dws CLI 模式：list-mentions/list 轮询接收，chat message send 发送。"""
 
@@ -165,7 +176,9 @@ class DwsDingTalk:
 
     async def _poll_private(self, start, end):
         """私聊采集（spike 已验证 dws list-all 可拉全量会话消息）：
-        跳过已配置群聊会话与自己发送的消息，其余单聊消息按私聊分发。"""
+        跳过已配置群聊会话与自己发送的消息，其余单聊消息按私聊分发；
+        list-all 混入的未配置群聊会话（singleChat 非真值）按 D1 拒因
+        not_configured 丢弃（不落地不进分析）。"""
         hits = 0
         try:
             data = await self._dws(["chat", "message", "list-all",
@@ -183,6 +196,11 @@ class DwsDingTalk:
             conv_id = conv.get("openConversationId") or conv.get("conversationId") or ""
             if conv_id and conv_id in group_conv_ids:
                 continue  # 群聊由群轮询处理
+            if not _is_single_chat(conv):
+                title = conv.get("title") or conv_id or "unknown"
+                self.db.audit("dingtalk", "msg_dropped_not_configured", title,
+                              f"list-all 群聊会话未配置，跳过 {len(conv.get('messages') or [])} 条")
+                continue
             for m in conv.get("messages") or []:
                 sender = m.get("sender") or ""
                 if self_name and sender == self_name:
