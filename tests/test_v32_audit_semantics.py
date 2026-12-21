@@ -14,7 +14,7 @@ from datetime import datetime, timedelta
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from localagent.db import DB
+from localagent.db import DB, AUDIT_ACTIONS
 from localagent.notify import Notifier
 from localagent.pipeline import Pipeline
 
@@ -59,7 +59,8 @@ def main():
 
     # ---------- 3. 弹窗节拍不打审计 ----------
     check("modal_reopen 节拍审计移除", '"modal_reopen"' not in SRC_NF)
-    check("modal_raised 首次弹起审计保留", '"modal_raised"' in SRC_NF)
+    check("modal_raised 节拍审计也移除（V33 白名单收紧）",
+          '"modal_raised"' not in SRC_NF or "modal_raised" not in AUDIT_ACTIONS)
 
     # ---------- 4. 运行时：拒因/守卫路径行为不变且零流水审计 ----------
     ws = tempfile.mkdtemp()

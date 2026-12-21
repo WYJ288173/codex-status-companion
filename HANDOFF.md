@@ -856,3 +856,42 @@ PRIVATE_FILTER 混含 at_me_direct）；②私聊收件箱与消息中枢边界�
   auth_checked / pet / menubar——零流水；stream 3 消费者正常（dws_stream）。
 - 历史脏数据（45 万行）由用户自行用 /audit 页「全部删除（按当前筛选）」清理，
   此后正常量级预计 <100 条/天。
+
+# 交接存档追加（2026-12-21 · V33 审计契约白名单）
+## 背景
+- 用户再次收紧口径：「流水账太多开发者根本没办法短时间内去阅读审核，我需要的是
+  有价值的审计日志」。V32 是逐个调用点摘除，新增打点仍可能漏进审计表；
+  V33 把契约固化到 db 层，从结构上杜绝未来的流水泄漏。
+
+## 契约（固化在 localagent/db.py）
+- AUDIT_ACTIONS frozenset 白名单 + db.audit() 入口把关：白名单外动作一律
+  静默丢弃，不再落 audit_logs。新增打点必须先对照五类判据进白名单。
+- 五类判据（注释写在 AUDIT_ACTIONS 上方）：
+  ① 数据变更（谁在什么时候动了什么数据）；
+  ② 对外发声（agent 发出的钉群/私聊消息与发送决策）；
+  ③ 安全/授权决策（写闸、方案闸、条目、开关、skill 执行授权）；
+  ④ 关键故障与恢复（含降级、断采、鉴权异常）；
+  ⑤ 生命周期（进程/连接启停）。
+- 不落库：流水/遥测类（环境快照、消息路由、弹窗节拍、待确认队列状态、
+  例行心跳、消费体启动、意图分类结果、task_success/task_failed）——
+  事实由 messages / runs / auth_exec / skill_invocations 等业务表承载。
+
+## 已交付（34 个测试文件全绿 + acceptance 21/21，服务已重启生效）
+1. 【db】AUDIT_ACTIONS（约 110 个动作）+ audit() 入口过滤；
+   动态名逐一核对：entry_{op} / tool_{action} / mode+"_process_spawned" /
+   mode+"_spawn_failed" / write_executed|write_failed / private_collect_* /
+   aone_req 四动作（create_requested/created/create_failed/engine_unavailable）/
+   用户操作三件套（reanalyze/rerun_submitted/manual_trigger_solution）。
+2. 【storage】cleanup_expired 零删除不写审计（实际删除才留痕）。
+3. 【测试】新增 test_v33_audit_contract.py（契约级回归：白名单外不落库、
+   五类代表动作落库、零删除清理静默）；v3/v4/v6/v16/v23/v31/v32/acceptance
+   断言口径同步（流水断言翻转为不写、种子数据改用白名单动作）。
+4. 【acceptance 顺手修】写条目 fixture 时间炸弹：auth_list.yaml 的
+   flyrp-write-fix-fee expiry='2026-09-30' 已过期导致 B4 失败（存量问题，
+   HEAD 上同样失败）；acceptance 复制配置时把 expiry 归一到 2099。
+
+## 测试与验证
+- 重启后仅 4 行且全在白名单内：agent_started / conn_started /
+  stale_runs_marked_failed / skill_config_warnings（旧代码重启写 13 行，
+  其中 10 行是流水）；稳态零流水，conn_state=dws_stream 流消费正常。
+- 历史行仍由用户在 /audit 页自行清理（V33 不删数据，只管新写入）。

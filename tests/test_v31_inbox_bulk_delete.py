@@ -228,8 +228,8 @@ async def main():
 
     # ---------- 8. 审计日志页：分页/筛选/勾选/单删/批删/全部删除 ----------
     for i in range(3):
-        db.audit("testcat", "test_audit_del", f"t{i}", f"detail-{i}")
-    db.audit("testcat2", "test_audit_keep", "keep", "detail-keep")
+        db.audit("testcat", "alert_acked", f"t{i}", f"detail-{i}")
+    db.audit("testcat2", "alert_acked", "keep", "detail-keep")
     db.conn.commit()
 
     h = html_of("/audit", days="0", cat="testcat")

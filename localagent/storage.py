@@ -78,7 +78,8 @@ def cleanup_expired(db, workspace, cfg):
                         (_cutoff(msg_days),))
     deleted["message_rows"] = r.rowcount
     db.conn.commit()
-    db.audit("storage", "cleanup_expired", "", str(deleted))
+    if any(deleted.values()):
+        db.audit("storage", "cleanup_expired", "", str(deleted))
     return deleted
 
 

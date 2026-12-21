@@ -21,6 +21,9 @@ async def main():
                     os.path.join(ws, "config", f))
     p = os.path.join(ws, "config", "auth_list.yaml")
     content = open(p).read().replace("enabled: false", "enabled: true")
+    # 测试装置不随配置里的固定 expiry 过期（条目带历史日期会因时间流逝被跳过）
+    import re as _re
+    content = _re.sub(r"expiry: '?[0-9T:+\-]+'?", "expiry: '2099-12-31T23:59:59+08:00'", content)
     open(p, "w").write(content)
     import yaml as _y
     ap = os.path.join(ws, "config", "agent.yaml")
@@ -60,8 +63,8 @@ async def main():
     check("B1 报警命中并分析", r.get("handled") and not r.get("normal"))
     pending = db.q("SELECT * FROM alerts WHERE status='pending'")
     check("B2 持久弹框(pending)已生成", len(pending) >= 1)
-    check("B3 群回复已暂存待确认(pending_reply)", any(a["action"] == "reply_pending" for a in db.q("SELECT * FROM audit_logs WHERE category='dingtalk'")))
     pr = db.one("SELECT * FROM auth_exec WHERE exec_result='pending_reply'")
+    check("B3 群回复已暂存待确认(pending_reply)", pr is not None)
     app.pipeline.send_reply(pr["id"])
     check("B3b 手动发送回复成功", any(a["action"] == "reply_sent_manual" for a in db.q("SELECT * FROM audit_logs WHERE category='dingtalk'")))
     execd = db.q("SELECT * FROM auth_exec WHERE entry_id='flyrp-write-fix-fee' AND matched=1")

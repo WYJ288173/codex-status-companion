@@ -194,8 +194,8 @@ async def main():
     rp = db.one("SELECT report_path FROM runs WHERE run_id=?", r1["run_id"])
     side = json.load(open(os.path.join(ws, rp["report_path"][:-3] + ".json")))
     check("报告侧车 intent 与库内一致", side.get("intent", {}).get("type") == "execute")
-    check("intent/classified 审计落库", db.one(
-        "SELECT 1 FROM audit_logs WHERE category='intent' AND action='classified'") is not None)
+    check("intent/classified 不写流水审计（V33 口径：事实在 messages.intent_json）",
+          db.one("SELECT 1 FROM audit_logs WHERE category='intent' AND action='classified'") is None)
 
     r2 = await app.pipeline.process({"msg_id": "v23-m2", "group": "答疑群",
                                      "sender": "同事A",

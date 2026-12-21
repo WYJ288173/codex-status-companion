@@ -169,8 +169,8 @@ p_fail = Pipeline(GateCfg(), db, notifier, OkDing(ok=False))
 p_fail._reply_if_allowed("g1", dict(result), "run-v6-auto-fail", source_text="验价失败报警")
 row_af = db.one("SELECT * FROM auth_exec WHERE run_id='run-v6-auto-fail'")
 check("门禁灰度未开启转 pending_reply", row_af["exec_result"] == "pending_reply", row_af["exec_result"])
-check("待确认审计带门禁原因",
-      db.one("SELECT 1 FROM audit_logs WHERE action='reply_pending' AND run_id='run-v6-auto-fail'") is not None)
+check("待确认不写流水审计（V33 口径：门禁决策在 auth_exec payload）",
+      db.one("SELECT 1 FROM audit_logs WHERE action='reply_pending' AND run_id='run-v6-auto-fail'") is None)
 pl_af = json.loads(row_af["payload"])
 check("payload 带 alert_type", pl_af.get("alert_type") == "验价", str(pl_af.get("alert_type")))
 check("payload 带门禁决策", pl_af.get("gate", {}).get("reply_decision") == "pending_confirm",

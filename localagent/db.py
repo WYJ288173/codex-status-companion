@@ -45,6 +45,58 @@ def now():
     return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
 
 
+# 审计契约（V33）：audit_logs 只落「数据变更 / 对外发声 / 安全授权决策 / 关键故障与恢复 /
+# 生命周期」五类事件，保证开发者能短时间通读、事后可追责取证。
+# 不落库：流水/遥测类（引擎环境快照、消息路由、弹窗节拍、待确认队列状态、例行心跳）——
+# 事实由 messages / runs / auth_exec / conn_state 等业务表承载。
+# 新增打点前先对照五类判据，不满足就不进白名单。
+AUDIT_ACTIONS = frozenset({
+    # —— 数据变更（谁在什么时候动了什么数据）——
+    "inbox_bulk_delete", "audit_bulk_delete", "alerts_ignored_all", "alert_acked",
+    "alert_ignored", "alert_dedup_ignored", "replies_ignored_all", "feedback",
+    "cleanup_expired", "cleanup_private", "archive_old", "purge_year", "enforce_quota",
+    "stale_runs_marked_failed", "batch_escalated", "request_purged_dangling",
+    "tool_added", "tool_edited", "tool_saved", "tool_deleted",
+    "reanalyze", "rerun_submitted", "manual_trigger_solution",
+    "create_requested", "created", "create_failed", "engine_unavailable",
+    # —— 对外发声（agent 发出的钉群/私聊消息与发送决策）——
+    "reply_sent", "reply_sent_private", "reply_sent_manual", "reply_auto",
+    "reply_auto_normal", "reply_auto_failed", "reply_auto_blocked",
+    "reply_normal_skipped", "reply_normal_blocked", "reply_normal_failed",
+    "reply_skipped", "reply_failed", "reply_no_reply", "reply_all_sent",
+    "reply_all_error", "reply_edited", "send_manual_failed", "send_reply_error",
+    "plan_reply_sent", "plan_reply_send_failed", "critical_notice",
+    # —— 安全/授权决策（写闸、方案闸、条目、开关、skill 执行授权）——
+    "write_executed", "write_executed_confirmed", "write_confirm_submitted",
+    "write_rejected", "write_failed", "write_blocked_by_switch",
+    "write_blocked_by_solution_gate", "write_limit_suggested",
+    "plan_step_missing_params", "plan_step_no_entry",
+    "plan_step_rejected", "solution_gate_toggled", "solution_added",
+    "solution_draft_added", "solution_edited", "solution_deleted",
+    "solution_synced_yuque", "entry_toggle", "entry_enabled", "entry_disabled",
+    "entry_added", "entry_edited", "entry_maxexec_updated", "entry_auto_disabled", "writes_switch_toggled",
+    "auto_reply_types_updated", "tasks_pause_toggled", "process_mode_toggled",
+    "listen_all_toggled", "engine_fallback_toggled", "private_collect_on",
+    "private_collect_off", "task_confirm_submitted", "task_denied",
+    "task_pending_auth", "dev_request_created", "dev_request_failed",
+    "request_draft_created", "request_confirmed", "suite_step_done",
+    "suite_step_failed", "suite_step_submitted",
+    # —— 关键故障与恢复（含降级、断采、鉴权异常）——
+    "engine_failed", "engine_downgraded", "model_downgraded",
+    "engine_resource_unavailable", "engine_models_exhausted",
+    "engine_unavailable_run", "probe_failed", "process_error", "auth_watch_error",
+    "auth_check_failed", "auth_error_detected", "dws_login_spawn_failed",
+    "dws_login_triggered", "dws_login_success", "dws_login_failed",
+    "dws_login_timeout", "poll_failed", "poll_recovered", "private_poll_failed",
+    "stream_consumer_error", "stream_consumer_restart", "task_bg_error",
+    "task_callback_error", "skill_config_warnings",
+    # —— 生命周期（进程/连接启停）——
+    "agent_started", "agent_stopped", "agent_quit_requested", "conn_started",
+    "pet_process_spawned", "menubar_process_spawned",
+    "pet_spawn_failed", "menubar_spawn_failed",
+})
+
+
 def new_id(prefix):
     return f"{prefix}-{uuid.uuid4().hex[:12]}"
 
@@ -132,6 +184,8 @@ class DB:
             return self.conn.execute(sql, args).fetchone()
 
     def audit(self, category, action, target="", detail="", run_id=None):
+        if action not in AUDIT_ACTIONS:
+            return
         self.insert("audit_logs", ts=now(), category=category, action=action,
                     target=target, detail=detail, run_id=run_id)
 

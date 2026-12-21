@@ -211,8 +211,8 @@ write_profile(prof_path, 2)  # expiring
 st = w6.startup_check()
 check("startup_check 识别 expiring 并触发登录", st == "expiring")
 check("_record_state 写 dws_auth 状态", "expiring" in (db6.get_state("dws_auth") or ""))
-check("auth_checked 审计存在",
-      db6.one("SELECT COUNT(*) c FROM audit_logs WHERE action='auth_checked'")["c"] >= 1)
+check("例行 auth_checked 心跳不写审计（V33 口径：只留异常与登录动作）",
+      db6.one("SELECT COUNT(*) c FROM audit_logs WHERE action='auth_checked'")["c"] == 0)
 write_profile(prof_path, 20)
 st2 = w6.startup_check()
 check("startup_check 健康时不触发登录", st2 == "ok")
