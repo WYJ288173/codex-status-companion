@@ -80,7 +80,9 @@ def _is_single_chat(conv):
 
 
 class DwsDingTalk:
-    """dws CLI 模式：list-mentions/list 轮询接收，chat message send 发送。"""
+    """dws CLI 模式：receive=stream 走钉钉个人事件 Stream 长连接实时采集
+    （ESA 不拦此通道）；receive=poll 保留 list-mentions/list 轮询兼容回退。
+    发送统一走 dws chat message send / webhook。"""
 
     def __init__(self, cfg, db, on_message):
         self.cfg = cfg
@@ -92,8 +94,134 @@ class DwsDingTalk:
         self.backfill_hours = int(dt_cfg.get("backfill_hours", 1))
         self.send_channel = dt_cfg.get("send", "dws")
         self.groups = {g.get("name"): g for g in cfg.groups}
+        # receive=stream：钉钉个人事件 Stream 长连接采集（ESA 不拦此通道，
+        # launchd 守护可用）；dws CLI 仅保留发送职责
+        self.receive = str(dt_cfg.get("receive", "poll"))
+        self.groups_by_id = {g.get("id"): g.get("name") for g in cfg.groups
+                             if g.get("id") and g.get("enabled", True)}
+        # Stream 至少一次投递：分析中消息约 13 分钟后才落库，库查重有空窗，
+        # 进程内 seen 集合兜底防重投二次触发分析/回复
+        self._seen_ids = {}
 
     async def start(self):
+        if self.receive == "stream":
+            return await self._stream_run()
+        return await self._poll_run()
+
+    # ---------- Stream 流式采集 ----------
+
+    async def _stream_run(self):
+        """每个启用报警群一个 user_im_message_receive_group 订阅 + 一个
+        user_im_message_receive_at（@我）订阅，事件实时走现有 pipeline。"""
+        subs = [(g["id"], g["name"]) for g in self.cfg.groups
+                if g.get("id") and g.get("enabled", True)
+                and g.get("mode") in ("alert", "both")]
+        self.db.set_state("dingtalk_conn", "stream_starting")
+        self.db.audit("dingtalk", "conn_started", "",
+                      f"stream mode: {len(subs)} groups + @me")
+        await asyncio.gather(
+            *[self._stream_consumer(cid, name) for cid, name in subs],
+            self._stream_consumer(None, "@me"))
+
+    async def _stream_consumer(self, cid, gname):
+        """单个订阅常驻消费：NDJSON 逐行解析，异常退出按退避重启。"""
+        if cid:
+            argv = ["dws", "event", "consume", "user_im_message_receive_group",
+                    "--group", cid, "--flatten", "-f", "ndjson"]
+        else:
+            argv = ["dws", "event", "consume", "user_im_message_receive_at",
+                    "--flatten", "-f", "ndjson"]
+        backoff = 10
+        while True:
+            started = time.time()
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    *argv, stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE)
+                self.db.audit("dingtalk", "stream_consumer_started",
+                              gname, f"pid={proc.pid}")
+                await self._pump_stream(proc, cid, gname)
+            except Exception as e:
+                self.db.audit("dingtalk", "stream_consumer_error",
+                              gname, str(e)[:200])
+            if time.time() - started > 300:
+                backoff = 10
+            self.db.set_state("dingtalk_conn", "stream_restarting")
+            self.db.audit("dingtalk", "stream_consumer_restart",
+                          gname, f"backoff={backoff}s")
+            await asyncio.sleep(backoff)
+            backoff = min(backoff * 2, 300)
+
+    async def _pump_stream(self, proc, cid, gname):
+        async def drain_err():
+            while True:
+                raw = await proc.stderr.readline()
+                if not raw:
+                    return
+                s = raw.decode(errors="replace").strip()
+                if "ready" in s:
+                    self.db.set_state("dingtalk_conn", "dws_stream")
+                if self.auth_watch is not None:
+                    try:
+                        self.auth_watch.on_poll_error(s)
+                    except Exception:
+                        pass
+
+        err_task = asyncio.create_task(drain_err())
+        try:
+            while True:
+                raw = await proc.stdout.readline()
+                if not raw:
+                    await proc.wait()
+                    return
+                s = raw.decode(errors="replace").strip()
+                if not s:
+                    continue
+                try:
+                    ev = json.loads(s)
+                except Exception:
+                    continue
+                if str(ev.get("type", "")).startswith("user_im_"):
+                    await self._dispatch_event(ev, cid, gname)
+        finally:
+            err_task.cancel()
+            if proc.returncode is None:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+
+    async def _dispatch_event(self, ev, cid, gname):
+        """Stream 事件 → pipeline 消息（字段口径与轮询路径对齐）。
+        @我事件若来自已订阅群事件的群，跳过等群事件按报警口径投递。"""
+        mid = ev.get("message_id") or ""
+        if not mid or mid in self._seen_ids or self.db.one(
+                "SELECT 1 FROM messages WHERE msg_id=?", mid):
+            return
+        self._seen_ids[mid] = True
+        while len(self._seen_ids) > 20000:
+            del self._seen_ids[next(iter(self._seen_ids))]
+        conv = ev.get("conversation_id") or cid or ""
+        at_me = ev.get("type") == "user_im_message_receive_at"
+        g = self.groups.get(self.groups_by_id.get(conv) or "")
+        if at_me and g and g.get("enabled", True) and g.get("mode") in ("alert", "both"):
+            return
+        group = (self.groups_by_id.get(conv)
+                 or ev.get("conversation_title") or ev.get("title")
+                 or (gname if cid else "") or f"cid:{conv[:12]}")
+        if not at_me and collect_of(self.cfg.groups, group) == "off":
+            self.db.audit("dingtalk", "msg_dropped_not_configured", group)
+            return
+        msg = {"msg_id": mid, "group": group,
+               "sender": ev.get("sender") or "unknown",
+               "text": ev.get("content") or "",
+               "msg_time": ev.get("create_time") or "",
+               "at_me": at_me}
+        await self.on_message(msg)
+
+    # ---------- 轮询采集（receive=poll 兼容回退） ----------
+
+    async def _poll_run(self):
         self.db.set_state("dingtalk_conn", "dws_polling")
         self.db.audit("dingtalk", "conn_started", "", "dws polling mode")
         last = self.db.get_state("dws_last_poll")
@@ -278,7 +406,7 @@ class DwsDingTalk:
             for attempt in (1, 2):
                 try:
                     r = subprocess.run(["dws", "chat", "message", "send", "--group", gid,
-                                        "--title", "LocalAgent", "--text", text, "-y"],
+                                        "--title", "LocalAgent", "--content", text, "-y"],
                                        capture_output=True, timeout=30)
                     if r.returncode == 0:
                         ok = True
@@ -311,7 +439,7 @@ class DwsDingTalk:
         for attempt in (1, 2):
             try:
                 r = subprocess.run(["dws", "chat", "message", "send", "--user", user_id,
-                                    "--title", "LocalAgent", "--text", text, "-y"],
+                                    "--title", "LocalAgent", "--content", text, "-y"],
                                    capture_output=True, timeout=30)
                 if r.returncode == 0:
                     ok = True

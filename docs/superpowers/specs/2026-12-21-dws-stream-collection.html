@@ -1,0 +1,164 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>LocalAgent 钉钉采集 Stream 化技术方案（dws_stream）</title>
+<style>
+  :root { --ink:#1f2328; --sub:#57606a; --line:#d0d7de; --bg:#f6f8fa; --accent:#1a5fb4; --ok:#1a7f37; --warn:#b35900; --bad:#c93c37; }
+  * { box-sizing: border-box; }
+  body { font: 15px/1.75 -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; color: var(--ink); margin: 0; background: #fff; }
+  .wrap { max-width: 980px; margin: 0 auto; padding: 48px 32px 80px; }
+  h1 { font-size: 26px; border-bottom: 2px solid var(--line); padding-bottom: 12px; }
+  h2 { font-size: 20px; margin-top: 44px; border-bottom: 1px solid var(--line); padding-bottom: 8px; }
+  h3 { font-size: 16px; margin-top: 28px; }
+  code, pre { font-family: "SF Mono", Menlo, Consolas, monospace; font-size: 13px; }
+  code { background: var(--bg); padding: 2px 6px; border-radius: 4px; }
+  pre { background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 14px 16px; overflow-x: auto; line-height: 1.6; }
+  table { border-collapse: collapse; width: 100%; margin: 14px 0; font-size: 14px; }
+  th, td { border: 1px solid var(--line); padding: 8px 12px; text-align: left; vertical-align: top; }
+  th { background: var(--bg); }
+  .tag { display: inline-block; font-size: 12px; padding: 1px 10px; border-radius: 999px; margin-right: 6px; white-space: nowrap; }
+  .tag.ok { background: #dafbe1; color: var(--ok); }
+  .tag.warn { background: #fff8c5; color: var(--warn); }
+  .tag.bad { background: #ffebe9; color: var(--bad); }
+  .meta { color: var(--sub); font-size: 13px; margin-top: -6px; }
+  .callout { border-left: 4px solid var(--accent); background: var(--bg); padding: 12px 16px; border-radius: 0 8px 8px 0; margin: 16px 0; }
+  .callout.warn { border-color: var(--warn); }
+  .callout.bad { border-color: var(--bad); }
+  ul, ol { padding-left: 24px; }
+  li { margin: 4px 0; }
+  .toc { background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 12px 20px; font-size: 14px; }
+  .toc a { color: var(--accent); text-decoration: none; }
+  .small { color: var(--sub); font-size: 13px; }
+  .arrow { color: var(--sub); }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<h1>LocalAgent 钉钉采集 Stream 化技术方案</h1>
+<p class="meta">2026-12-21 · 方案状态：<span class="tag ok">已上线</span> · 涉及模块：<code>localagent/dingtalk.py</code> · 模式名：<code>receive: stream</code>（连接态 <code>dws_stream</code>）</p>
+
+<div class="toc">
+<b>目录</b>：
+① 背景与故障链 ② 根因 ③ 方案决策与试验证据 ④ 架构设计 ⑤ 事件解析与字段口径 ⑥ 实现变更清单 ⑦ 验证记录 ⑧ 已知限制 ⑨ 后续事项
+</div>
+
+<h2>① 背景与故障链（2026-12-21 实录）</h2>
+<p>消息中枢当日出现"钉群消息只到 12-20、今天的消息缺失"，排查确认三层原因叠加：</p>
+<ol>
+  <li><b>14:01 起采集全断</b>：旧 dws CLI（<code>~/.qoderwork/bin/dws</code> v1.0.52.1，open 版）被组织渠道管控封禁（<code>CHANNEL_NOT_AUTHORIZED</code>），所有聊天读取失败；</li>
+  <li><b>14:01 前服务端数据已退化</b>：私聊出现旧 msg_time 冻结 + 新 msg_id 重复投递，数据源在硬故障前先脏了一段时间；</li>
+  <li><b>升级 CLI 后仍断</b>：切换到最新 ali 版（v1.0.71-beta-1，登录/PAT 均正常）后，agent 守护进程发起的 dws 调用仍失败——ESA 拦截（见②）。仅交互终端会话（iTerm2/Qoder 祖先链）可正常调用。</li>
+</ol>
+<p>当日处置：CLI 升级 + 从受信会话手动回补 29+7 条当日消息（<code>/api/simulate</code> 走真实 pipeline），数据恢复后进入本方案的根治改造。</p>
+
+<h2>② 根因：ESA 按进程祖先链拦截 REST 通道</h2>
+<div class="callout bad">
+<b>ESA（EnterpriseSecurityAgent）企业安全策略</b>：新 CLI 每次经 <code>mcp-gw.dingtalk.com</code> 的 REST 请求（读取与发送）都需本地 ESA 代理签发凭证（<code>esa.v1.../PrepareHeaders</code>）。策略（<code>cli_sdk_rule/180451</code>）按<b>调用进程的祖先链</b>判定：链上无受信软件（如 launchd → Python(agent) → dws）→ 拒签 → 服务端返回 <code>ENTERPRISE_NOT_AUTHORIZED</code>。交互会话（qodercli ← iTerm2 ← launchd）被识别为受信软件 → 放行。
+</div>
+<p>关键结论（均已实测）：</p>
+<ul>
+  <li>PAT 授权（<code>dws pat chmod chat.message:list</code>）<b>不绕过</b> ESA；</li>
+  <li>launchd 下 <code>list-mentions</code>（读）与 <code>chat message send</code>（发）<b>同样被拦</b>；</li>
+  <li>这是集团有意的企业安全控制，不做任何绕过尝试。</li>
+</ul>
+
+<h2>③ 方案决策与试验证据</h2>
+<p>钉钉开放平台 <b>Stream 模式（个人事件订阅）</b>走的是与 mcp-gw REST 完全不同的通道：<code>dws event consume</code> 建立 WebSocket 长连接，服务端<b>实时推送</b>事件（NDJSON 到 stdout）。三重试验证据：</p>
+<table>
+  <tr><th>验证项</th><th>方法</th><th>结果</th></tr>
+  <tr><td>守护进程可用性</td><td>launchd 测试作业全新拉起 bus（无受信祖先）</td><td><span class="tag ok">通过</span> bus pid 36342，transport connected，ESA 不拦此通道</td></tr>
+  <tr><td>端到端实时性</td><td>受信会话发消息 → consume 收事件</td><td><span class="tag ok">通过</span> 事件秒级到达，payload 字段干净可映射</td></tr>
+  <tr><td>10 分钟试运行</td><td>launchd 挂 trial 脚本（2 群 + @我 订阅，事件注入 agent）</td><td><span class="tag ok">通过</span> 真实消息 28 秒完成"到达→注入→拉起分析 run"闭环</td></tr>
+</table>
+<p>事件目录可用能力（用户级订阅，无需企业自建应用）：</p>
+<ul>
+  <li><code>user_im_message_receive_group</code>：指定群消息（报警采集核心）</li>
+  <li><code>user_im_message_receive_at</code>：@我的消息（全量会话）</li>
+  <li><code>user_im_message_receive_o2o</code> / <code>_user</code>：指定单聊 / 指定发送人（私聊，需按联系人订阅）</li>
+</ul>
+<div class="callout">
+<b>决策</b>：采集从 dws REST 轮询切换为 Stream 长连接订阅；<b>dws CLI 退役采集职责</b>，仅保留发送（回复）用途——与用户指令一致。轮询路径保留为兼容回退（<code>receive: poll</code>）。
+</div>
+
+<h2>④ 架构设计</h2>
+<pre>
+                 ┌─ consumer: user_im_message_receive_group --group cid(质量监控) ─┐
+dws event _bus ──┼─ consumer: user_im_message_receive_group --group cid(审计群)    ─┼─→ NDJSON stdout
+(共享长连接)     └─ consumer: user_im_message_receive_at（@我）                    ─┘
+                                        │ 逐行解析（--flatten 顶层业务字段）
+                                        ▼
+                          _dispatch_event：映射 + 去重 → on_message
+                                        ▼
+                          pipeline.process（规则匹配 / 聚合批 / 分析 run / 中枢）
+</pre>
+<ul>
+  <li><b>订阅拓扑</b>：<code>groups.yaml</code> 中 <code>enabled 且 mode∈(alert,both) 且有 id</code> 的群各一个 group 事件订阅；另挂一个 <code>@我</code> 事件订阅（不指定会话）。</li>
+  <li><b>进程管理</b>：每个订阅一个常驻 consume 子进程（<code>asyncio.subprocess</code>）；异常退出按退避重启（10s 起步、×2、封顶 300s；稳态运行超 5 分钟重置）。bus 由 dws 自动拉起/复用，服务端订阅自动创建/复用（<code>dws event stop</code> 可取消）。</li>
+  <li><b>鉴权看护复用</b>：consume 的 stderr 行进入既有 <code>DwsAuthWatch.on_poll_error</code>（自过滤鉴权类错误→自动拉起登录）；启动/每日检查逻辑不变。</li>
+  <li><b>自回复防回环</b>：agent 回复消息会以事件回流，复用 pipeline 既有守卫（正文前缀 <code>**LocalAgent 分析结论</code> 命中 <code>self_reply_skipped</code>）。</li>
+  <li><b>连接态</b>：<code>stream_starting</code> → ready 后 <code>dws_stream</code>；消费体重启中 <code>stream_restarting</code>。</li>
+</ul>
+
+<h2>⑤ 事件解析与字段口径</h2>
+<p>flatten 事件示例（真实采样）：</p>
+<pre>
+{"type":"user_im_message_receive_group","message_id":"msgf9z...==",
+ "conversation_id":"cidfdkcd...==","sender":"华扬",
+ "sender_open_dingtalk_id":"DHJYY...","content":"消息正文",
+ "create_time":"2026-12-21 16:53:52","event_time":1797843232532}
+</pre>
+<table>
+  <tr><th>事件字段</th><th>pipeline 消息字段</th><th>规则</th></tr>
+  <tr><td><code>message_id</code></td><td><code>msg_id</code></td><td>去重主键（进程内 seen 集合 + DB 查重双层）</td></tr>
+  <tr><td><code>conversation_id</code></td><td><code>group</code></td><td>经 <code>groups_by_id</code> 反查群名；未知会话按 <code>conversation_title</code> → <code>title</code> → <code>cid:前缀</code> 兜底</td></tr>
+  <tr><td><code>sender</code> / <code>content</code> / <code>create_time</code></td><td><code>sender</code> / <code>text</code> / <code>msg_time</code></td><td>与轮询路径 createTime 口径一致</td></tr>
+  <tr><td>事件类型 <code>type</code></td><td><code>at_me</code></td><td><code>user_im_message_receive_at</code> → True；群事件 → False</td></tr>
+</table>
+<p><b>@我事件去重规则</b>：若 @我事件来自"已订阅群事件"的群（mode alert/both 且有 id），跳过，由群事件按报警口径（at_me=False）投递——与轮询行为一致；其余会话（如仅 at 群）按 at_me=True 正常分发，未配置会话由 pipeline 按 D1 拒因丢弃。</p>
+<div class="callout warn">
+<b>至少一次投递防护</b>：Stream 可能因重连重投事件；分析中消息约 13 分钟后才落库，库查重存在空窗，故增加进程内 seen 集合（上限 20000，先进先出）防重投二次触发分析/回复。
+</div>
+
+<h2>⑥ 实现变更清单</h2>
+<table>
+  <tr><th>文件</th><th>变更</th></tr>
+  <tr><td><code>localagent/dingtalk.py</code></td><td>① <code>__init__</code>：解析 <code>receive</code>、构建 <code>groups_by_id</code>、<code>_seen_ids</code>；② <code>start()</code> 按 receive 分流；③ 新增 <code>_stream_run / _stream_consumer / _pump_stream / _dispatch_event</code>；④ 原轮询循环改名 <code>_poll_run</code>（poll_once/_poll_private/reply/reply_private 原样保留）；⑤（CLI 升级配套）回复 <code>--text</code>→<code>--content</code> ×2</td></tr>
+  <tr><td><code>workspace/config/agent.yaml</code></td><td><code>dingtalk.receive: stream</code>；<code>private_bot_senders</code> 增加 机器猪</td></tr>
+  <tr><td><code>tests/test_v30_stream.py</code></td><td>新增 15 项断言：配置解析/分支/字段口径/去重/@我跳过规则/not_configured/订阅集合</td></tr>
+</table>
+
+<h2>⑦ 验证记录（2026-12-21）</h2>
+<ul>
+  <li><b>回归</b>：test_v30 15/15；test_v29 23/23；v25–v28、v2 共 233 项断言全绿；<code>py_compile</code> + import 通过。</li>
+  <li><b>上线</b>：agent 重启后 3 个订阅（2 群 + @我）全部 <code>stream_consumer_started</code>，连接态 <code>dws_stream</code>，切换后零 <code>poll_failed</code>。</li>
+  <li><b>实时性</b>：VERIFY3 消息 17:42:40 发送 → 17:42:42（<b>2 秒</b>）agent 收到、命中报警规则、进聚合批（audit：<code>alert_batched</code>）；后续按产品固有流程走聚合（约 5 分钟）→ 分析（约 13 分钟）→ 结论落库。</li>
+  <li><b>多消费者并存</b>：agent 的 consume 与诊断 consume 同时收到同一事件，互不冲突。</li>
+  <li><b>边界验证</b>：关键字不全的消息（缺"报警"）被规则 AND 关系正确 no_match 丢弃（audit：1 秒内 <code>msg_dropped_unauthorized</code>），链路无泄漏。</li>
+</ul>
+
+<h2>⑧ 已知限制</h2>
+<table>
+  <tr><th>限制</th><th>影响</th><th>状态</th></tr>
+  <tr><td><b>回复发送仍被 ESA 拦</b></td><td>agent 确认代发结论时 <code>dws send</code> 返回 <code>ENTERPRISE_NOT_AUTHORIZED</code>（launchd 实测）；当前回复走 <code>reply_pending</code> 人工确认，确认后代发失败留审计</td><td><span class="tag warn">待根治</span>（见⑨）</td></tr>
+  <tr><td><b>私聊无全量事件</b></td><td>事件目录只有"指定单聊/指定发送人"，无全量私聊；Stream 模式下私聊采集（原 <code>_poll_private</code>）不再运行</td><td><span class="tag warn">已明确取舍</span></td></tr>
+  <tr><td><b>仅 at 群需配 id</b></td><td>答疑群等 <code>mode: at_me</code> 群若 <code>id</code> 留空，@我事件无法反查群名（走 cid 兜底后被 not_configured 丢弃）</td><td><span class="tag warn">需补配置</span></td></tr>
+  <tr><td><b>断采告警口径</b></td><td>轮询路径的"采集中断 N 分钟"toast 逻辑未平移到 Stream 路径；Stream 断线可见于连接态 <code>stream_restarting</code> 与 <code>stream_consumer_*</code> 审计</td><td><span class="tag warn">后续增强</span></td></tr>
+</table>
+
+<h2>⑨ 后续事项</h2>
+<ol>
+  <li><b>回复链路根治</b>（二选一或并行）：① 加官方群 160800044722 申请 LocalAgent 守护进程授权/白名单；② 为回复群配置<b>机器人 webhook</b>（<code>_reply_webhook</code> 代码已存在，直发不经 mcp-gw、不受 ESA 管）。</li>
+  <li><b>私聊采集增强</b>：按 <code>private_whitelist</code> 联系人批量建立 <code>user_im_message_receive_o2o</code> 订阅。</li>
+  <li><b>答疑群补 <code>id</code></b>：在 groups.yaml 填入会话 id 以启用 @我事件反查。</li>
+  <li><b>Stream 断线 toast</b>：连续重启未恢复时推送宠物窗提醒（对齐轮询时代的断采告警体验）。</li>
+  <li>代码提交：本方案涉及 <code>dingtalk.py</code> / <code>agent.yaml</code> / <code>test_v30_stream.py</code> 待提交（conventional commits + AI trailer 规范）。</li>
+</ol>
+
+<p class="small">本文档为自包含技术方案记录，对应 PRD V5 采集能力的技术实现演进；历史 PRD 位于语雀（serveflightchange/aicoding），如需回写 PRD 需另行操作。</p>
+
+</div>
+</body>
+</html>
