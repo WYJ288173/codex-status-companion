@@ -89,8 +89,9 @@ check("聚合批只产生 1 个 run", db.one("SELECT COUNT(*) c FROM runs")["c"]
 check("3 条消息共享同一 run_id",
       db.one("SELECT COUNT(DISTINCT run_id) c FROM messages WHERE msg_id LIKE 'b%'")["c"] == 1
       and db.one("SELECT COUNT(*) c FROM messages WHERE msg_id LIKE 'b%'")["c"] == 3)
-check("留 alert_batch_analyzed 审计",
-      db.one("SELECT 1 FROM audit_logs WHERE action='alert_batch_analyzed'") is not None)
+check("聚合流水不写审计（V32 口径：消息共享 run_id 即事实）",
+      db.one("SELECT 1 FROM audit_logs WHERE action IN "
+             "('alert_batched','alert_batch_analyzed','msg_matched')") is None)
 rows = db.q("SELECT payload FROM auth_exec WHERE entry_id='dt-reply'")
 check("聚合批只生成 1 条待回复", len(rows) == 1, str(len(rows)))
 md = json.loads(rows[0]["payload"])["markdown"]

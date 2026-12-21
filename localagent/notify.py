@@ -114,5 +114,4 @@ class Notifier:
                 for r in rows:
                     nxt = (datetime.now().astimezone() + timedelta(minutes=self.reopen_min)).isoformat(timespec="seconds")
                     self.db.update("alerts", "alert_id", r["alert_id"], reopen_at=nxt)
-                    self.db.audit("ui", "modal_reopen", r["alert_id"])
                 self._push_modal()

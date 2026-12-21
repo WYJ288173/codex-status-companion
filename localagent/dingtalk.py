@@ -210,7 +210,6 @@ class DwsDingTalk:
                  or ev.get("conversation_title") or ev.get("title")
                  or (gname if cid else "") or f"cid:{conv[:12]}")
         if not at_me and collect_of(self.cfg.groups, group) == "off":
-            self.db.audit("dingtalk", "msg_dropped_not_configured", group)
             return
         msg = {"msg_id": mid, "group": group,
                "sender": ev.get("sender") or "unknown",
@@ -227,8 +226,10 @@ class DwsDingTalk:
         last = self.db.get_state("dws_last_poll")
         err_since = None
         down_alert_at = None
+        was_down = False
         while True:
             ok = False
+            err_text = ""
             # 失败快速重试：瞬时网络错误 10s 退避重试，避免干等下一轮扩大采集空窗
             for attempt in range(3):
                 try:
@@ -243,7 +244,7 @@ class DwsDingTalk:
                     break
                 except Exception as e:
                     self.db.set_state("dingtalk_conn", "dws_error")
-                    self.db.audit("dingtalk", "poll_failed", "", str(e)[:200])
+                    err_text = str(e)[:200]
                     if self.auth_watch is not None:
                         try:
                             self.auth_watch.on_poll_error(str(e))
@@ -252,13 +253,21 @@ class DwsDingTalk:
                     if attempt < 2:
                         await asyncio.sleep(10)
             now_dt = datetime.now(CST)
+            # 审计口径（V32）：采集故障只记状态转换——进入失败 1 条、恢复 1 条（含中断时长），
+            # 重试与持续失败不逐条写审计；中断时长由 err_since→poll_recovered 完整还原
+            if not ok and not was_down:
+                self.db.audit("dingtalk", "poll_failed", "", err_text)
+            if ok and was_down and err_since is not None:
+                mins = int((now_dt - err_since).total_seconds() // 60)
+                self.db.audit("dingtalk", "poll_recovered", "", f"中断 {mins} 分钟后恢复")
             if ok:
                 err_since = None
                 down_alert_at = None
+                was_down = False
             else:
-                # 断采提醒：持续失败超 5 分钟显式提醒，之后每 10 分钟提醒一次
                 if err_since is None:
                     err_since = now_dt
+                # 断采提醒：持续失败超 5 分钟显式提醒，之后每 10 分钟提醒一次
                 if (now_dt - err_since) >= timedelta(minutes=5) and (
                         down_alert_at is None
                         or (now_dt - down_alert_at) >= timedelta(minutes=10)):
@@ -266,8 +275,8 @@ class DwsDingTalk:
                     self.db.set_state("dingtalk_conn", "dws_down")
                     self.db.set_state("pet_toast", f"⚠ 钉钉采集中断已 {mins} 分钟，请检查网络/dws")
                     self.db.set_state("pet_toast_ts", now())
-                    self.db.audit("dingtalk", "poll_down_alert", "", f"down {mins}min")
                     down_alert_at = now_dt
+                was_down = True
             await asyncio.sleep(self.poll_seconds)
 
     async def _dws(self, argv):
@@ -292,8 +301,6 @@ class DwsDingTalk:
             # D1 采集归一：未配置采集（含停用/非法 mode）的群 @我 不落地不进分析，
             # 拒因 not_configured 与「配置了但读授权收紧」的 unauthorized 区分
             if collect_of(self.cfg.groups, title) == "off":
-                for m in conv.get("messages") or []:
-                    self.db.audit("dingtalk", "msg_dropped_not_configured", title)
                 continue
             for m in conv.get("messages") or []:
                 if await self._dispatch(title, m, at_me=True):
@@ -329,8 +336,13 @@ class DwsDingTalk:
                                     "--end", _fmt_list_time(end),
                                     "--limit", "50"])
         except Exception as e:
-            self.db.audit("dingtalk", "private_poll_failed", "", str(e)[:200])
+            # 审计口径（V32）：私聊采集失败按「连续失败只记首条」，
+            # 成功取到数据即复位，避免逐轮刷屏
+            if not getattr(self, "_priv_err_on", False):
+                self.db.audit("dingtalk", "private_poll_failed", "", str(e)[:200])
+                self._priv_err_on = True
             return 0
+        self._priv_err_on = False
         group_conv_ids = {g.get("id") for g in self.groups.values() if g.get("id")}
         self_name = self.cfg.dingtalk.get("owner_name", "")
         whitelist = self.cfg.dingtalk.get("private_whitelist") or []
@@ -341,16 +353,12 @@ class DwsDingTalk:
             if conv_id and conv_id in group_conv_ids:
                 continue  # 群聊由群轮询处理
             if not _is_single_chat(conv):
-                title = conv.get("title") or conv_id or "unknown"
-                self.db.audit("dingtalk", "msg_dropped_not_configured", title,
-                              f"list-all 群聊会话未配置，跳过 {len(conv.get('messages') or [])} 条")
                 continue
             for m in conv.get("messages") or []:
                 sender = m.get("sender") or ""
                 if self_name and sender == self_name:
                     continue  # 自己发的消息不采集
-                # 机器人播报私聊（报警助手等）不采集：仅处理真人消息；
-                # 静默跳过同 blocklist——重叠窗口回退下无 msg_id 落地锚点，审计会重复刷屏
+                # 机器人播报私聊（报警助手等）不采集：仅处理真人消息
                 if sender in bots:
                     continue
                 # D1 私聊联系人过滤（可选）：blocklist 精确排除，whitelist 存在时仅采白名单；

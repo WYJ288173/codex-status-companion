@@ -103,9 +103,9 @@ async def main():
           str([m["group"] for m in captured]))
     check("未配置/停用群 @我 不落地", hits == 2 and
           not any(m["group"] in ("未配置群", "停用群") for m in captured))
-    check("未配置/停用拒因 not_configured（聚合计数）", db.one(
+    check("未配置/停用拒因不写审计（V32 口径：不落地即事实）", db.one(
         "SELECT COUNT(*) c FROM audit_logs WHERE action='msg_dropped_not_configured' "
-        "AND target IN ('未配置群','停用群')")["c"] == 2)
+        "AND target IN ('未配置群','停用群')")["c"] == 0)
     check("群全量 list 仅对 alert/both 拉取（采集范围同 groups.yaml）",
           sorted(list_calls) == ["cidAlert1", "cidBoth1"], str(list_calls))
     check("落地消息带 at_me 标记", all(m["at_me"] for m in captured))
@@ -116,9 +116,9 @@ async def main():
                                     "at_me": True})
     check("alert 群 @我 未命中报警规则 → not_configured",
           r.get("reason") == "not_configured", str(r))
-    check("拒因审计落 not_configured", db.one(
+    check("拒因 not_configured 不写审计（V32 口径：reason 即拒因）", db.one(
         "SELECT 1 FROM audit_logs WHERE action='msg_dropped_not_configured' "
-        "AND target='底座测试群'") is not None)
+        "AND target='底座测试群'") is None)
     r = await app.pipeline.process({"msg_id": "v22-p2", "group": "答疑群",
                                     "sender": "同事A", "text": "随便聊聊",
                                     "at_me": True})
@@ -133,9 +133,9 @@ async def main():
     at_me_entry["enabled"] = True
     check("配置 at_me 但读授权收紧 → unauthorized（区别于未配置）",
           r.get("reason") == "no_read_entry", str(r))
-    check("授权收紧拒因仍报 unauthorized", db.one(
+    check("授权收紧拒因不写审计（V32 口径）", db.one(
         "SELECT 1 FROM audit_logs WHERE action='msg_dropped_unauthorized' "
-        "AND target='答疑群'") is not None)
+        "AND target='答疑群'") is None)
 
     # ---------- 3. at_me 群 @我直连现状保持 ----------
     r = await app.pipeline.process({"msg_id": "v22-p4", "group": "答疑群",
@@ -216,12 +216,10 @@ async def main():
     await d3._poll_private(_t, _t)
     check("群聊会话（singleChat=False）不落地", [m["sender"] for m in cap4] == ["王五"],
           str([m["sender"] for m in cap4]))
-    check("群聊丢弃拒因 not_configured（含标题与条数）", db.one(
-        "SELECT 1 FROM audit_logs WHERE action='msg_dropped_not_configured' "
-        "AND target='出海订单监控群' AND detail LIKE '%list-all 群聊会话未配置%'") is not None)
-    check("singleChat 缺字段按群聊严格丢弃", "赵六" not in [m["sender"] for m in cap4]
-          and db.one("SELECT 1 FROM audit_logs WHERE action='msg_dropped_not_configured' "
-                     "AND target='缺字段会话'") is not None)
+    check("群聊会话丢弃不写审计（V32 口径：不采集即事实）", db.one(
+        "SELECT COUNT(*) c FROM audit_logs WHERE action='msg_dropped_not_configured' "
+        "AND target IN ('出海订单监控群','缺字段会话')")["c"] == 0)
+    check("singleChat 缺字段按群聊严格丢弃", "赵六" not in [m["sender"] for m in cap4])
     check("一对一单聊正常采集", len(cap4) == 1 and cap4[0]["conv_type"] == "private"
           and cap4[0]["group"] == "私聊:王五")
 

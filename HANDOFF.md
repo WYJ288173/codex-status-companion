@@ -823,3 +823,36 @@ PRIVATE_FILTER 混含 at_me_direct）；②私聊收件箱与消息中枢边界�
   tech_requirement 建议）正确渲染，通知类 run 无按钮。
 - 拒采审计聚合：未配置群（出海订单监控等）全部按 not_configured 拒绝，
   机器猪误采问题未复发。服务重启后零新增 traceback。
+
+# 交接存档追加（2026-12-21 · V32 审计口径收紧）
+
+## 背景
+- 审计表堆至 45 万行，用户明确口径：审计日志只记「对 LocalAgent 的操作有变化影响、
+  有利于判断决策、对开发者有取证参考价值」的事件；轮询重试类流水账无意义。
+- 三大刷屏源（历史构成 87%）：poll_failed 24.9 万（token 过期后 2 个月里每次重试
+  逐条写审计，3 次/轮 × 14s/轮）、modal_reopen 7.7 万（弹窗 20s 节拍循环逐条写）、
+  msg_dropped_* 3.7 万（@me 全量订阅逐条拒因）。
+- 数据事实由 messages.matched_rule / runs 行承载，审计行本身是冗余复制。
+
+## 已交付（v32 20 项 + 全量 33 个测试文件全绿，服务已重启生效）
+1. 【pipeline】13 处流水打点摘除：msg_matched / alert_batched /
+   alert_batch_analyzed / msg_dropped_unauthorized / msg_dropped_not_configured /
+   msg_skipped_stale / stale_delivery_skipped / duplicate_alert_skipped /
+   self_reply_skipped / broadcast_skipped_other_owner / at_me_unrecognized /
+   msg_skipped_paused。拒因语义保留在 process() 返回 reason；事实注记保留在
+   messages.matched_rule（页面中文样式不变）。
+2. 【dingtalk 轮询】采集故障改状态转换式审计：poll_failed 仅进入失败写 1 条、
+   恢复写 poll_recovered（含中断时长），中断时长由 err_since 完整还原；
+   poll_down_alert 逐次审计移除（断采 5 分钟/10 分钟 toast 提醒保留）；
+   3 次快速重试与鉴权看护 on_poll_error 逐次触达不变。
+3. 【dingtalk 私聊】private_poll_failed 按「连续失败只记首条」（_priv_err_on
+   成功复位）；list-all 混入群聊会话静默丢弃。
+4. 【notify】modal_reopen 弹窗节拍审计移除（modal_raised 首次弹起保留）。
+5. 【测试】v6/v7/v8/v9/v22/v30 断言口径同步（流水审计断言翻转为不写）；
+   新增 test_v32_audit_semantics.py（源码口径 + 运行时零流水审计 + 行为不变）。
+
+## 测试与验证
+- 重启后审计动作仅：agent_started / conn_started / stream_consumer_started ×3 /
+  auth_checked / pet / menubar——零流水；stream 3 消费者正常（dws_stream）。
+- 历史脏数据（45 万行）由用户自行用 /audit 页「全部删除（按当前筛选）」清理，
+  此后正常量级预计 <100 条/天。

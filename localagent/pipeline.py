@@ -86,7 +86,6 @@ class Pipeline:
         未命中且 at_me 时走 @我 专项分析；否则丢弃。"""
         db = self.db
         if db.get_state("tasks_paused") == "1":
-            db.audit("task", "msg_skipped_paused", msg["group"], "", None)
             return {"handled": False, "reason": "tasks_paused"}
         # 全局静默开关（默认开）：非@我消息不处理、不入库、不展示；
         # 后台开启 listen_all 后监听处理所有告警消息（优先于群级 process_mode）。
@@ -97,7 +96,6 @@ class Pipeline:
         # 自回复降噪：LocalAgent 自己回复到群里的结论消息被读回后不得当成新报警分析，
         # 否则会形成自我匹配、污染同类关联池并产生重复结论
         if (msg.get("text") or "").lstrip("*").strip().startswith("LocalAgent 分析结论"):
-            db.audit("dingtalk", "self_reply_skipped", msg["group"], "", None)
             return {"handled": False, "reason": "self_reply"}
         entries = self.cfg.auth_entries
         parsed = parse_sunfire_alert(msg["text"])
@@ -120,8 +118,6 @@ class Pipeline:
                               matched_entry_id=entry["id"],
                               matched_rule="broadcast_not_my_owner", run_id=None,
                               source_text=msg["text"])
-                    db.audit("dingtalk", "broadcast_skipped_other_owner", msg["group"],
-                             "", None)
                     return {"handled": False, "reason": "broadcast_owner_not_me"}
             # 新鲜度守卫：dws 会延迟回填数小时~数天前的老消息，
             # 预警时间超过 2 小时的老消息只记录不分析，避免老报警反复占据页面
@@ -136,8 +132,6 @@ class Pipeline:
                               matched_entry_id=entry["id"],
                               matched_rule="stale_backfill", run_id=None,
                               source_text=msg["text"])
-                    db.audit("dingtalk", "msg_skipped_stale", msg["group"],
-                             f"预警时间 {_at[:16]} 早于2小时窗口", None)
                     return {"handled": False, "reason": "stale_backfill"}
             # 迟到投递降噪：预警时间远早于采集时间（默认60分钟）视为迟到投递，
             # 只记录不分析不回复，避免老报警被当成新报警回复到群里
@@ -157,8 +151,6 @@ class Pipeline:
                               matched_entry_id=entry["id"],
                               matched_rule="stale_delivery", run_id=None,
                               source_text=msg["text"])
-                    db.audit("dingtalk", "stale_delivery_skipped", msg["group"],
-                             f"预警时间 {_at} 迟于采集 {int(_delay_min)} 分钟", None)
                     return {"handled": False, "reason": "stale_delivery"}
                 # 同报警去重：同家族+同预警时间已有分析 run，不重复分析回复
                 _fam = correlate.family_key(msg["text"])
@@ -174,8 +166,6 @@ class Pipeline:
                                       matched_entry_id=entry["id"],
                                       matched_rule="duplicate_alert", run_id=None,
                                       source_text=msg["text"])
-                            db.audit("dingtalk", "duplicate_alert_skipped", msg["group"],
-                                     f"同家族 {_fam} 预警时间 {_at} 已分析", None)
                             return {"handled": False, "reason": "duplicate_alert"}
             cd_key = f"{msg['group']}:{(parsed or {}).get('app') or ''}"
             # 聚合窗口开启时 cooldown 在开批时判定（见下），窗口内报警进批不丢弃
@@ -193,15 +183,12 @@ class Pipeline:
                 # not_configured；配置了但读授权被收紧（auth_list 直改脱同步）报 unauthorized
                 from .dingtalk import collect_of
                 if collect_of(self.cfg.groups, msg["group"]) in ("at_me", "both"):
-                    db.audit("dingtalk", "msg_dropped_unauthorized", msg["group"])
                     return {"handled": False, "reason": "no_read_entry"}
-                db.audit("dingtalk", "msg_dropped_not_configured", msg["group"])
                 return {"handled": False, "reason": "not_configured"}
             if not any(k in msg["text"] for k in
                        ("分析", "报警", "审计", "订单", "traceId", "异常", "订正", "退票", "改签", "审查", "工单")):
                 self.ding.reply(msg["group"],
                                 "无法识别分析请求。支持用法：@我 + 报警内容 / 订单号 / traceId / 问题描述。")
-                self.db.audit("dingtalk", "at_me_unrecognized", msg["group"], msg["text"][:80])
                 db.insert("messages", ignore=True, msg_id=msg["msg_id"], group_name=msg["group"],
                           sender=msg["sender"], received_at=now(),
                           msg_time=msg.get("msg_time") or None,
@@ -219,7 +206,6 @@ class Pipeline:
                 return {"handled": False, "reason": "cooldown"}
         else:
             # 非授权群的非@消息：不落地
-            db.audit("dingtalk", "msg_dropped_unauthorized", msg["group"])
             return {"handled": False, "reason": "no_match"}
 
         codes = [it["code"] for it in audit_parsed["items"]] if audit_parsed else []
@@ -251,8 +237,6 @@ class Pipeline:
                 b = {"items": []}
                 self._batches[msg["group"]] = b
             b["items"].append(item)
-            db.audit("dingtalk", "alert_batched", msg["group"],
-                     f"聚合窗口{agg_min}分钟，批内{len(b['items'])}条", None)
             if len(b["items"]) == 1:
                 await self._schedule_flush(msg["group"], agg_min)
             return {"handled": True, "batched": True, "batch_size": len(b["items"])}
@@ -312,10 +296,6 @@ class Pipeline:
                       run_id=run_id, source_text=m["text"], parsed_json=it["audit_json"],
                       conversation_type=conv_type, conversation_id=it_conv_id,
                       reply_target=m.get("reply_target") or m["group"])
-            db.audit("dingtalk", "msg_matched", m["group"], it["rule_hit"], run_id)
-        if batched:
-            db.audit("dingtalk", "alert_batch_analyzed", msg["group"],
-                     f"{len(items)}条报警合并为1次分析", run_id)
 
         corr = correlate.build_context(db, text, codes, run_id=run_id)
         if corr:

@@ -153,8 +153,8 @@ r = asyncio.run(p.process({"msg_id": "sr1", "group": "g1", "sender": "LocalAgent
                            "text": SELF_REPLY, "at_me": False}))
 check("自回复消息不当成新报警", r.get("reason") == "self_reply", str(r))
 check("自回复不产生 run", db.one("SELECT COUNT(*) c FROM runs")["c"] == runs_before)
-check("留 self_reply_skipped 审计",
-      db.one("SELECT 1 FROM audit_logs WHERE action='self_reply_skipped'") is not None)
+check("自回复守卫不写流水审计（V32 口径：reason 即拒因）",
+      db.one("SELECT 1 FROM audit_logs WHERE action='self_reply_skipped'") is None)
 
 # ---------- 5. 引擎提示词同步 ----------
 from localagent.engine import PROMPT_TEMPLATE

@@ -123,10 +123,9 @@ check("迟到投递只记录不分析",
 check("迟到/重复均未触发钉群回复", not ding.calls, str(ding.calls))
 check("run 总数未因迟到/重复增加",
       db.one("SELECT COUNT(*) c FROM runs")["c"] == runs_before + 1)
-check("留 stale_delivery 审计",
-      db.one("SELECT 1 FROM audit_logs WHERE action='stale_delivery_skipped'") is not None)
-check("留 duplicate_alert 审计",
-      db.one("SELECT 1 FROM audit_logs WHERE action='duplicate_alert_skipped'") is not None)
+check("流水类拒因不再写审计（V32 口径：消息行 matched_rule 已注记）",
+      db.one("SELECT 1 FROM audit_logs WHERE action IN "
+             "('stale_delivery_skipped','duplicate_alert_skipped')") is None)
 
 # ---------- 4. 页面展示样式 ----------
 wsrc = open(os.path.join(os.path.dirname(__file__), "..", "localagent", "webapp.py")).read()

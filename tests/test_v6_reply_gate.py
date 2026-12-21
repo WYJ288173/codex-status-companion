@@ -351,7 +351,9 @@ dingsrc2 = open(os.path.join(os.path.dirname(__file__), "..", "localagent", "din
                 encoding="utf-8").read()
 check("轮询失败 10s 退避重试", "for attempt in range(3)" in dingsrc2
       and "await asyncio.sleep(10)" in dingsrc2)
-check("断采超 5 分钟提醒", "poll_down_alert" in dingsrc2 and "采集中断" in dingsrc2)
+check("断采超 5 分钟提醒（toast 保留）", "采集中断" in dingsrc2)
+check("采集故障审计改状态转换式（V32：进入/恢复各一条）",
+      "poll_recovered" in dingsrc2 and "poll_down_alert" not in dingsrc2)
 check("轮询间隔默认 20s", 'dt_cfg.get("poll_seconds", 20)' in dingsrc2)
 check("手动发送不确定结论需二次确认", "仍要发送？" in src and "force" in src)
 

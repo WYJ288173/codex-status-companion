@@ -126,10 +126,9 @@ async def main():
     check("无 title 的未知会话 cid 兜底不崩", len(cap) == 4 and cap[3]["group"].startswith("cid:"))
 
     # ---------- 4. 未配置会话群事件丢弃 ----------
-    drops = db.q("SELECT * FROM audit_logs WHERE action='msg_dropped_not_configured'")
+    n = len(cap)
     await d._dispatch_event(ev("st6", "cidF6"), "cidF6", "未配置群")
-    drops2 = db.q("SELECT * FROM audit_logs WHERE action='msg_dropped_not_configured'")
-    check("未配置群事件 not_configured 拒因落审计", len(drops2) == len(drops) + 1)
+    check("未配置群事件 not_configured 拒因丢弃（不落地不写审计，V32 口径）", len(cap) == n)
 
     # ---------- 5. 空 msg_id / 非事件行安全跳过 ----------
     n = len(cap)
