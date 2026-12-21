@@ -84,7 +84,7 @@ check("进批期间不产生 run", db.one("SELECT COUNT(*) c FROM runs")["c"] ==
 check("窗口内报警不被 cooldown 丢弃",
       db.one("SELECT COUNT(*) c FROM messages WHERE matched_rule='cooldown'")["c"] == 0)
 
-asyncio.run(p._flush("g1"))
+asyncio.run(p._flush(p._batch_key("g1", texts[0])))
 check("聚合批只产生 1 个 run", db.one("SELECT COUNT(*) c FROM runs")["c"] == 1)
 check("3 条消息共享同一 run_id",
       db.one("SELECT COUNT(DISTINCT run_id) c FROM messages WHERE msg_id LIKE 'b%'")["c"] == 1

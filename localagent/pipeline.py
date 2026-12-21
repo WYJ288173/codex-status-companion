@@ -52,23 +52,29 @@ class Pipeline:
                 self.db.audit("task", "process_error",
                               str((msg or {}).get("group", ""))[:50], str(e)[:200])
 
-    async def _schedule_flush(self, group, agg_min):
+    def _batch_key(self, group, text):
+        """批聚合键：群 + 报警家族。不同故障类型（出票失败 vs 验价no fare 等）各自开批、
+        各产独立的 run/报告/回复，禁止混进同一份报告；同家族短窗内仍合并去刷屏。"""
+        fam = correlate.family_key(text)
+        return f"{group}::{fam}" if fam else f"{group}::misc"
+
+    async def _schedule_flush(self, batch_key, agg_min):
         """聚合窗口到期后触发批分析；有 worker 时经队列串行，避免并发跑引擎。"""
         if self.queue is None:
             async def _direct():
                 await asyncio.sleep(agg_min * 60)
-                await self._flush(group)
+                await self._flush(batch_key)
             asyncio.ensure_future(_direct())
             return
         queue = self.queue
 
         async def _later():
             await asyncio.sleep(agg_min * 60)
-            await queue.put({"__flush__": group})
+            await queue.put({"__flush__": batch_key})
         asyncio.ensure_future(_later())
 
-    async def _flush(self, group):
-        b = self._batches.pop(group, None)
+    async def _flush(self, batch_key):
+        b = self._batches.pop(batch_key, None)
         if not b or not b["items"]:
             return
         await self._analyze_items(b["items"])
@@ -219,14 +225,18 @@ class Pipeline:
                 "pre_intent": ({"type": pre_label, "reason": pre_reason}
                                if pre_label in ("consult", "execute") else None)}
 
-        # 同群聚合窗口：短时间连续报警合并为一次分析、一条统一回复，避免逐条刷屏；
+        # 同群聚合窗口：短时间连续「同家族」报警合并为一次分析、一条统一回复，避免逐条刷屏；
+        # 报警家族不同的消息各开各批（出票失败与验价no fare 不混报告）；
         # @我 与审计播报即时处理不聚合；no_aggregate（模拟注入）直通
         agg_min = self._agg_minutes()
         if (agg_min > 0 and trigger == "dingtalk_alert" and not audit_parsed
                 and not msg.get("no_aggregate")):
-            b = self._batches.get(msg["group"])
+            bkey = self._batch_key(msg["group"], msg["text"])
+            b = self._batches.get(bkey)
             if b is None:
-                cd_key = f"{msg['group']}:{(parsed or {}).get('app') or ''}"
+                # 开批冷却带家族维度：同群不同故障类型互不抑制，各自开批各自分析
+                fam = correlate.family_key(msg["text"])
+                cd_key = f"{msg['group']}:{(parsed or {}).get('app') or ''}:{fam or 'misc'}"
                 if self.cooldowns.hit(cd_key):
                     db.insert("messages", ignore=True, msg_id=msg["msg_id"],
                               group_name=msg["group"], sender=msg["sender"],
@@ -235,10 +245,10 @@ class Pipeline:
                               matched_rule="cooldown", run_id=None, source_text=msg["text"])
                     return {"handled": False, "reason": "cooldown"}
                 b = {"items": []}
-                self._batches[msg["group"]] = b
+                self._batches[bkey] = b
             b["items"].append(item)
             if len(b["items"]) == 1:
-                await self._schedule_flush(msg["group"], agg_min)
+                await self._schedule_flush(bkey, agg_min)
             return {"handled": True, "batched": True, "batch_size": len(b["items"])}
         return await self._analyze_items([item])
 

@@ -381,6 +381,50 @@ def _skill_hints(cfg, ctx_text, pre_type=None):
             "实际使用的 skill 必须在输出 JSON 的 skills_used 中登记）】\n" + lines)
 
 
+# 域路由（V34）：报警按改签/退票域路由业务分析 skill，结论必须落到根因与建议解决方案
+_CHANGE_KWS = ("改签", "change-flight", "flycp", "验座", "验价", "询价", "出票", "改签底座")
+_REFUND_KWS = ("退票", "退款", "flyrp", "refund", "退票费")
+
+DOMAIN_SKILL_PROMPTS = {
+    "change": ("\n\n【域路由（强制）】本报警属于改签域。必须优先调用 change-flight-business-analysis "
+               "skill（改签业务分析）按其流程完成排查：链路定位、日志/订单取证、业务规则核对，"
+               "然后基于取证总结提炼结论报告。conclusion 必须明确错误根因（归因 + 链路/模块定位）"
+               "与影响面；根因细节与取证过程写入 evidence；建议解决方案写入 suggestions"
+               "（action_type 与归因一致，可执行不空泛）。未按 skill 流程完成排查前禁止直接下结论；"
+               "skill 实际使用情况必须写入 skills_used。"),
+    "refund": ("\n\n【域路由（强制）】本报警属于退票域。必须优先调用 refund-business-analysis "
+               "skill（退票业务分析）按其流程完成排查：退票链路定位、日志/订单取证、费用与权益核对，"
+               "然后基于取证总结提炼结论报告。conclusion 必须明确错误根因（归因 + 链路/模块定位）"
+               "与影响面；根因细节与取证过程写入 evidence；建议解决方案写入 suggestions"
+               "（action_type 与归因一致，可执行不空泛）。未按 skill 流程完成排查前禁止直接下结论；"
+               "skill 实际使用情况必须写入 skills_used。"),
+}
+
+
+def detect_domain(text):
+    """按报警文本关键词判定改签/退票域；命中数相同或都未命中返回 None（走通用分析）。"""
+    t = text or ""
+    c = sum(t.count(k) for k in _CHANGE_KWS)
+    r = sum(t.count(k) for k in _REFUND_KWS)
+    if c > r:
+        return "change"
+    if r > c:
+        return "refund"
+    return None
+
+
+def _build_prompt(cfg, ctx_text, pre_type=None):
+    """分析 prompt 组装：基础模板 + 域路由（改/退域强制业务分析 skill）+ 只读 skill 提示。"""
+    prompt = PROMPT_TEMPLATE.format(context=ctx_text)
+    dom = detect_domain(ctx_text)
+    if dom:
+        prompt += DOMAIN_SKILL_PROMPTS[dom]
+    hint = _skill_hints(cfg, ctx_text, pre_type=pre_type)
+    if hint:
+        prompt += hint
+    return prompt
+
+
 async def analyze(cfg, db, context: dict, run_id):
     ctx_text = context.get("text", "") + " " + json.dumps(context.get("extra", {}), ensure_ascii=False)
     pre = context.get("extra", {}).get("pre_intent") or {}
@@ -389,10 +433,7 @@ async def analyze(cfg, db, context: dict, run_id):
         result = _mock_analyze(ctx_text, context.get("source"))
         engine, version = "mock-qoder", "1.20.0"
     else:
-        prompt = PROMPT_TEMPLATE.format(context=ctx_text)
-        hint = _skill_hints(cfg, ctx_text, pre_type=pre.get("type"))
-        if hint:
-            prompt += hint
+        prompt = _build_prompt(cfg, ctx_text, pre_type=pre.get("type"))
         result, engine, model = await _run_with_downgrade(cfg, db, prompt, run_id)
         version = model or "default-model"
         if result.get("anomalies") and not result.get("evidence"):

@@ -632,7 +632,8 @@ histSelUI();
             # SQL 放宽到 3 天（分析时间可能晚于预警时间很久），再按预警时间在 Python 层过滤
             wide = (datetime.now(CST) - timedelta(days=3)).isoformat(timespec="seconds")
             sql = ("SELECT a.*, r.report_path AS report_path, r.trigger_type AS trigger_type, "
-                   "r.source_text AS run_text, m.collected_at AS collected_at "
+                   "r.source_text AS run_text, r.status AS run_status, "
+                   "m.collected_at AS collected_at "
                    "FROM alerts a LEFT JOIN runs r ON a.run_id=r.run_id "
                    "LEFT JOIN (SELECT run_id, MIN(received_at) AS collected_at "
                    "FROM messages GROUP BY run_id) m ON a.run_id=m.run_id "
@@ -686,7 +687,12 @@ histSelUI();
                     pr = pr_by_run.get(a["run_id"])
                     if pr:
                         btns += f"<button onclick=\"sendReply({pr['id']})\">回复到钉群</button> "
-                btns += f"<button class='gray' onclick=\"reanalyze('{a['run_id']}')\">重新分析</button>"
+                # 引擎失败/不可用的 P3 报警：重试按原始报警直跑（rerun），不强制输入意见；
+                # 仅「结论不准需补充线索」的重新分析才要求用户输入
+                if a["run_status"] in ("failed", "engine_unavailable"):
+                    btns += f"<button class='gray' onclick=\"rerun('{a['run_id']}')\">重试分析</button>"
+                else:
+                    btns += f"<button class='gray' onclick=\"reanalyze('{a['run_id']}')\">重新分析</button>"
                 dv = dev_by_run.get(a["run_id"])
                 if dv and dv["status"] == "created":
                     btns += (f" <a style='color:#7ee7b0;font-size:12px' "
@@ -732,6 +738,10 @@ if(st){st.innerHTML="<span style='color:#f59e0b'>… 分析中</span>";}
 const btn=document.getElementById('ra_'+run);if(btn){btn.disabled=true;btn.textContent='分析中…';}}
 async function reanalyze(run){const note=prompt('分析哪里不准？补充你的判断/线索，将携带该输入重新触发分析：');if(note===null)return;try{
 const j=await jfetch('/api/reanalyze/'+run,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({note:note})});
+if(j.error){alert('失败：'+j.error);return}
+markRunning(run);setTimeout(()=>location.reload(),800)}catch(e){alert('触发失败：'+e.message)}}
+async function rerun(run){if(!confirm('按原始报警重新执行分析？'))return;try{
+const j=await jfetch('/api/rerun/'+run,{method:'POST'});
 if(j.error){alert('失败：'+j.error);return}
 markRunning(run);setTimeout(()=>location.reload(),800)}catch(e){alert('触发失败：'+e.message)}}
 async function devReq(run){try{const j=await jfetch('/api/dev_request/create',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({run_id:run})});

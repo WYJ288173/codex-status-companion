@@ -895,3 +895,29 @@ PRIVATE_FILTER 混含 at_me_direct）；②私聊收件箱与消息中枢边界�
   stale_runs_marked_failed / skill_config_warnings（旧代码重启写 13 行，
   其中 10 行是流水）；稳态零流水，conn_state=dws_stream 流消费正常。
 - 历史行仍由用户在 /audit 页自行清理（V33 不删数据，只管新写入）。
+
+# 交接存档追加（2026-12-21 · V34 报警中心三项体验修复）
+## 背景
+用户三项诉求：① P3 分析引擎失败的报警，重试分析不应强制输入意见；
+② 出票失败与 no fare 失败的报告混在同一份报告里，是错误的；
+③ 分析内容过于简单、没有明确根因与建议解决方案——改签报警要走改签业务分析
+skill、退票报警要走退票业务分析 skill 排查后总结提炼结论。
+
+## 已交付（35 个测试文件全绿 + acceptance 21/21，服务已重启生效）
+1. 【pipeline 批聚合】聚合键从「群」升级为「群 + 报警家族」（correlate.family_key）：
+   同群窗口内出票失败与验价no fare 各开各批、各产独立 run/报告/回复；
+   同家族仍合并去刷屏；开批 cooldown 加家族维度（跨家族不误伤、同家族
+   flush 后仍被抑制）；_flush/_schedule_flush 键参数同步更名。
+2. 【engine 域路由】detect_domain（改签/退票关键词计数，平局不路由）+
+   _build_prompt：改签域报警注入「必须优先调用 change-flight-business-analysis
+   skill 按流程排查，conclusion 明确根因与影响面、suggestions 给可执行方案」
+   强制指令；退票域同理注入 refund-business-analysis；中性文本不注入。
+3. 【webapp 报警中心】报警行查询带 r.status：failed / engine_unavailable 的
+   P3 引擎失败报警渲染「重试分析」按钮（rerun 按原始报警直跑，零输入）；
+   仅正常完成的 run 才保留「重新分析」（prompt 要求补充线索）。
+4. 【测试】v9/v10 flush 键适配；新增 test_v34_alert_domain_routing.py
+   （24 项：域判定/prompt 注入/批分离/回复不混/cooldown 家族维度/源码接线）。
+
+## 验证
+- 全量 35 测试文件 + acceptance 21/21 全绿；重启后 dws_stream 正常、
+  报警中心页面按钮正常渲染（重试分析/重新分析并存）。

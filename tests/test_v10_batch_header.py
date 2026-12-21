@@ -73,8 +73,9 @@ for i in range(42):
 check("42 条全部进批", all(r.get("batched") for r in rs) and rs[-1]["batch_size"] == 42)
 
 # 模拟批内最早到达时间为真实采集时刻（00:17）
-p._batches["g1"]["items"][0]["arrived_at"] = base.isoformat(timespec="seconds")
-asyncio.run(p._flush("g1"))
+_bkey = p._batch_key("g1", alert_text(base, f"9985903660000"))
+p._batches[_bkey]["items"][0]["arrived_at"] = base.isoformat(timespec="seconds")
+asyncio.run(p._flush(_bkey))
 rows = db.q("SELECT payload FROM auth_exec WHERE entry_id='dt-reply'")
 check("聚合批仅 1 条回复", len(rows) == 1, str(len(rows)))
 md = json.loads(rows[0]["payload"])["markdown"]
