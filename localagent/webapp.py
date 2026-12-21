@@ -1342,6 +1342,9 @@ window.addEventListener('load',watchExecuting)
                     f"<div class='card' style='cursor:pointer' "
                     f"onclick=\"location.href='/private/conv?sess={_u_quote(sess)}'\">"
                     f"<div style='display:flex;gap:10px;align-items:center;flex-wrap:wrap'>"
+                    f"<input type='checkbox' class='sel' value='{_u_quote(sess)}' "
+                    f"onclick=\"event.stopPropagation()\" "
+                    f"style='accent-color:#7c3aed' title='勾选以批量删除'>"
                     f"<span style='background:#7c3aed;border-radius:4px;padding:1px 8px'>私聊</span>"
                     f"<b style='font-size:14px'>{rdr.esc(name)}</b>"
                     f"<span style='color:#9fb3c0;font-size:12px'>{s['msg_cnt']} 条 · "
@@ -1362,7 +1365,12 @@ window.addEventListener('load',watchExecuting)
                       f"消息 {usage['messages']} · 待回复 {sum(pend.values())} · {usage_txt}。"
                       "分析结论授权发送前只呈现不发送；闲聊（未命中工作关键词）只记录不分析。</p>"
                     + f"<p><button class='gray' onclick=\"pvtCleanup()\">清理过期未采纳"
-                      f"（忽略/超期 &gt;{ign_days} 天，已回复保留 {rep_days} 天）</button></p>")
+                      f"（忽略/超期 &gt;{ign_days} 天，已回复保留 {rep_days} 天）</button>"
+                      " · <label style='cursor:pointer;font-size:12px'>"
+                      "<input type='checkbox' onclick='pvtSelAll(this)'>全选本页</label> "
+                      "<button onclick='pvtBulkDelete()'>删除选中会话</button>"
+                      "<span style='color:#9fb3c0;font-size:12px'>（会话全部消息及关联"
+                      "分析/待回复草稿一并删除，不可恢复）</span></p>")
             js = """<script>
 async function pvtToggle(){try{
 const r=await fetch('/api/settings/private_collect_toggle',{method:'POST'});
@@ -1378,6 +1386,17 @@ if(!confirm('清理过期未采纳数据：忽略/超期草稿 '+j.stale_runs+' 
 r=await fetch('/api/private/cleanup',{method:'POST'});j=await r.json();
 if(j.error)throw new Error(j.error);alert('已清理 '+(j.messages)+' 条消息');location.reload();
 }catch(e){alert('清理失败：'+e.message)}}
+function pvtSelAll(cb){document.querySelectorAll('.sel').forEach(x=>x.checked=cb.checked)}
+async function pvtBulkDelete(){try{
+const ss=[...document.querySelectorAll('.sel:checked')].map(x=>x.value);
+if(!ss.length){alert('请先勾选要删除的会话');return}
+if(!confirm('删除选中的 '+ss.length+' 个私聊会话？会话内全部消息及关联分析 run、'
++'待回复草稿将一并删除，不可恢复。'))return;
+const r=await fetch('/api/inbox/bulk_delete',{method:'POST',
+headers:{'Content-Type':'application/json'},body:JSON.stringify({sessions:ss})});
+const j=await r.json();if(j.error)throw new Error(j.error);
+alert('已删除 '+j.messages+' 条消息'+(j.runs?('，含 '+j.runs+' 个分析 run'):''));location.reload();
+}catch(e){alert('删除失败：'+e.message)}}
 </script>"""
             body = head + _pager("/inbox", {"source": "private", "kw": kw, "days": days},
                                   total, per, page_n) + (
@@ -1475,7 +1494,10 @@ if(j.error)throw new Error(j.error);alert('已清理 '+(j.messages)+' 条消息'
                 f"<div style='{border};border-radius:8px;padding:10px;margin-bottom:8px;"
                 f"background:#161d21'>"
                 f"<div style='display:flex;gap:10px;flex-wrap:wrap;align-items:center;"
-                f"font-size:12px'>{src_badge}<span style='color:#e6edf3'>{src_txt}</span>"
+                f"font-size:12px'>"
+                f"<input type='checkbox' class='sel' value='{_u_quote(m['msg_id'])}' "
+                f"style='accent-color:#38bdf8' title='勾选以批量删除'>"
+                f"{src_badge}<span style='color:#e6edf3'>{src_txt}</span>"
                 f"<span class='{it['state_cls']}' style='font-weight:bold'>"
                 f"{it['state_label']}</span>{intent_html}{sev}"
                 f"<span style='color:#9fb3c0;font-size:11px' "
@@ -1491,10 +1513,32 @@ if(j.error)throw new Error(j.error);alert('已清理 '+(j.messages)+' 条消息'
                    f"color:#9fb3c0;font-size:11px'>原文与上下文</summary>"
                    f"<pre>{rdr.esc(text[:1200])}</pre></details>" if len(text) > 100 else "")
                 + "</div>")
-        body = ("<h2>消息中枢 · 统一收件箱</h2>" + tabs + flt + stat
+        bulk_bar = ("<div style='margin:8px 0;display:flex;gap:10px;align-items:center;"
+                    "font-size:12px;flex-wrap:wrap'>"
+                    "<label style='cursor:pointer'><input type='checkbox' "
+                    "onclick='inboxSelAll(this)'>全选本页</label>"
+                    "<button class='gray' style='font-size:11px;padding:2px 8px' "
+                    "onclick='inboxBulkDelete()'>删除选中</button>"
+                    "<span style='color:#9fb3c0'>勾选后批量删除（关联分析 run 与"
+                    "待回复草稿一并删除，不可恢复）</span></div>")
+        bulk_js = """<script>
+function inboxSelAll(cb){document.querySelectorAll('.sel').forEach(x=>x.checked=cb.checked)}
+async function inboxBulkDelete(){try{
+const ids=[...document.querySelectorAll('.sel:checked')].map(x=>x.value);
+if(!ids.length){alert('请先勾选要删除的消息');return}
+if(!confirm('删除选中的 '+ids.length+' 条消息？关联的分析 run 与待回复草稿'
++'将一并删除，不可恢复。'))return;
+const r=await fetch('/api/inbox/bulk_delete',{method:'POST',
+headers:{'Content-Type':'application/json'},body:JSON.stringify({msg_ids:ids})});
+const j=await r.json();if(j.error)throw new Error(j.error);
+alert('已删除 '+j.messages+' 条消息'+(j.runs?('，含 '+j.runs+' 个分析 run'):''));location.reload();
+}catch(e){alert('删除失败：'+e.message)}}
+</script>"""
+        body = ("<h2>消息中枢 · 统一收件箱</h2>" + tabs + flt + stat + bulk_bar
                 + _pager("/inbox", {"source": source, "itype": itype, "state": state,
                                     "kw": kw, "days": days}, total, per, page_n)
-                + (cards or "<p style='color:#9fb3c0'>当前筛选条件下没有消息。</p>"))
+                + (cards or "<p style='color:#9fb3c0'>当前筛选条件下没有消息。</p>")
+                + bulk_js)
         return page(body)
 
     @app.get("/inbox/detail", response_class=HTMLResponse)
@@ -1956,6 +2000,60 @@ alert(j.error||('已发送 '+j.sent+'/'+j.total+' 条'));location.reload()}catch
             return {"error": str(e)[:200]}
         out["messages"] += out.pop("irrelevant_messages", 0)
         return out
+
+    @app.post("/api/inbox/bulk_delete")
+    async def inbox_bulk_delete_api(request: Request):
+        """消息中枢批量删除（UI 多选）：钉群消息按 msg_id、私聊按会话名整会话删除。
+        级联删除孤儿 run 及其 auth_exec/alerts/evidence/reports_meta（聚合批中仍有
+        消息引用的 run 保留；仍在运行的 run 跳过，等完成后再删）；
+        dev_requests 与磁盘报告文件保留。会话参数仅接受 私聊: 前缀。"""
+        import urllib.parse as _up
+        try:
+            data = await request.json()
+        except Exception:
+            return {"error": "请求体不是合法 JSON"}
+        unq = _up.unquote
+        msg_ids = sorted({unq(str(x)) for x in (data.get("msg_ids") or []) if x})[:500]
+        sessions = [s for s in sorted({unq(str(x)) for x in
+                                       (data.get("sessions") or []) if x})
+                    if s.startswith("私聊:")][:500]
+        if not msg_ids and not sessions:
+            return {"error": "未提供要删除的 msg_ids 或 sessions"}
+        deleted = {"messages": 0, "runs": 0, "auth_exec": 0, "alerts": 0,
+                   "evidence": 0, "reports_meta": 0}
+        run_ids = set()
+        if msg_ids:
+            ph = ",".join("?" for _ in msg_ids)
+            run_ids |= {r["run_id"] for r in db.q(
+                f"SELECT DISTINCT run_id FROM messages WHERE msg_id IN ({ph}) "
+                "AND run_id IS NOT NULL", *msg_ids)}
+            deleted["messages"] += db.conn.execute(
+                f"DELETE FROM messages WHERE msg_id IN ({ph})", msg_ids).rowcount
+        if sessions:
+            ph = ",".join("?" for _ in sessions)
+            run_ids |= {r["run_id"] for r in db.q(
+                f"SELECT DISTINCT run_id FROM messages WHERE group_name IN ({ph}) "
+                "AND run_id IS NOT NULL", *sessions)}
+            deleted["messages"] += db.conn.execute(
+                f"DELETE FROM messages WHERE group_name IN ({ph})", sessions).rowcount
+        if run_ids:
+            run_ids = sorted(run_ids)
+            ph = ",".join("?" for _ in run_ids)
+            orphans = [r["run_id"] for r in db.q(
+                f"SELECT run_id FROM runs WHERE run_id IN ({ph}) "
+                "AND finished_at IS NOT NULL AND run_id NOT IN "
+                "(SELECT run_id FROM messages WHERE run_id IS NOT NULL)", *run_ids)]
+            if orphans:
+                ph2 = ",".join("?" for _ in orphans)
+                for table in ("auth_exec", "alerts", "evidence", "reports_meta"):
+                    deleted[table] = db.conn.execute(
+                        f"DELETE FROM {table} WHERE run_id IN ({ph2})", orphans).rowcount
+                deleted["runs"] = db.conn.execute(
+                    f"DELETE FROM runs WHERE run_id IN ({ph2})", orphans).rowcount
+        db.conn.commit()
+        db.audit("ui", "inbox_bulk_delete", "private" if sessions else "messages",
+                 json.dumps(deleted, ensure_ascii=False))
+        return deleted
 
     # ---------- 开发集成 Phase 1（PRD V5 #2）：登记为 Aone 需求 ----------
     @app.get("/dev", response_class=HTMLResponse)
