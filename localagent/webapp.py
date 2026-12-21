@@ -241,6 +241,24 @@ def _pager(path, params, total, per, page_n, page_field="page_n", per_field="per
     return "<p style='font-size:12px'>" + "　".join(n for n in nav if n) + "</p>"
 
 
+def _inbox_tabs(source):
+    """消息中枢分类 tabs（全部 / 钉群消息 / 私聊消息）：两大分类间切换，
+    任何分类视图都常驻 tabs——进入私聊分类后仍可一键回钉群分类（用户指令
+    #1：私聊视图无法回退查看钉群消息）。at_me/alert 为钉群子集筛选，
+    高亮钉群消息 tab。"""
+    def style(v):
+        on = v == source or (v == "group" and source in ("at_me", "alert"))
+        return ("background:#0e4429;color:#e6edf3;font-weight:bold' "
+                if on else "background:#22303a;color:#9fb3c0' ")
+    return ("<div style='display:flex;gap:8px;margin-bottom:10px'>"
+            + "".join(
+                f"<a href='/inbox?source={v}' class='tab' "
+                f"style='padding:4px 14px;border-radius:6px;font-size:13px;{style(v)}>"
+                + lb + "</a>"
+                for v, lb in (("", "全部"), ("group", "钉群消息"), ("private", "私聊消息")))
+            + "</div>")
+
+
 def build_app(app_ctx):
     app = FastAPI(docs_url=None, redoc_url=None)
     # 悬浮窗/菜单栏以 pywebview:// 来源跨域轮询 /api/state，须放行 CORS 否则状态恒为 idle
@@ -1336,9 +1354,9 @@ window.addEventListener('load',watchExecuting)
             usage = st.private_usage(db)
             kb = usage["bytes"] / 1024
             usage_txt = (f"占用约 {kb / 1024:.1f} MB" if kb > 1024 else f"占用约 {kb:.0f} KB")
-            head = ("<h2>消息中枢 · 私聊消息</h2>"
-                    "<p>仅一对一单聊会话（采集" + ("开启" if collect_on else "关闭")
-                    + "）。<button class='gray' onclick=\"pvtToggle()\">"
+            head = ("<h2>消息中枢 · 私聊消息</h2>" + _inbox_tabs(source)
+                    + "<p>仅一对一单聊会话（采集" + ("开启" if collect_on else "关闭")
+                    + "，机器人播报不采集）。<button class='gray' onclick=\"pvtToggle()\">"
                     + ("关闭" if collect_on else "开启") + "私聊采集</button></p>"
                     + f"<p style='color:#9fb3c0;font-size:12px'>会话 {total} · "
                       f"消息 {usage['messages']} · 待回复 {sum(pend.values())} · {usage_txt}。"
@@ -1379,15 +1397,7 @@ if(j.error)throw new Error(j.error);alert('已清理 '+(j.messages)+' 条消息'
             sel = " selected" if val == cur else ""
             return f"<option value='{val}'{sel}>{label}</option>"
 
-        tabs = ("<div style='display:flex;gap:8px;margin-bottom:10px'>"
-                + "".join(
-                    f"<a href='/inbox?source={v}' class='tab' "
-                    f"style='padding:4px 14px;border-radius:6px;font-size:13px;"
-                    + ("background:#0e4429;color:#e6edf3;font-weight:bold' " if v == source or (v == "" and source == "")
-                       else "background:#22303a;color:#9fb3c0' ") + ">"
-                    + lb + "</a>"
-                    for v, lb in (("", "全部"), ("group", "钉群消息"), ("private", "私聊消息")))
-                + "</div>")
+        tabs = _inbox_tabs(source)
         flt = ("<form method='get' action='/inbox' style='display:flex;gap:8px;"
                "flex-wrap:wrap;align-items:center;font-size:12px'>"
                "<input type='hidden' name='source' value='" + rdr.esc(source) + "'>"
@@ -1468,8 +1478,9 @@ if(j.error)throw new Error(j.error);alert('已清理 '+(j.messages)+' 条消息'
                 f"font-size:12px'>{src_badge}<span style='color:#e6edf3'>{src_txt}</span>"
                 f"<span class='{it['state_cls']}' style='font-weight:bold'>"
                 f"{it['state_label']}</span>{intent_html}{sev}"
-                f"<span style='color:#9fb3c0;font-size:11px'>"
-                f"{rdr.esc((m['received_at'] or '')[5:16].replace('T', ' '))}</span>"
+                f"<span style='color:#9fb3c0;font-size:11px' "
+                f"title='消息时间（预警时间/钉群消息时间优先，非采集时间）'>"
+                f"{rdr.esc((it['eff'] or '')[5:16])}</span>"
                 f"{rule_note}<span style='flex:1'></span>{rep_link} {act_link} {detail_link}</div>"
                 f"<div style='margin-top:6px;font-size:13px;color:#9fb3c0'>{preview}</div>"
                 + (f"<div style='margin-top:2px;font-size:11px' class='err'>"

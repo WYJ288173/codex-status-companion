@@ -12,6 +12,8 @@ dingtalk:
   owner_name: 华扬
   # 私聊采集（PRD V5 #5 / Q3 默认开）：仅采集关键词命中的工作相关私聊，闲聊只记录；授权前不发送
   private_collect: true
+  # 私聊机器人发送者（报警助手等官方 bot 的播报私聊不采集不处理，默认已含报警助手；追加名单在此扩展）
+  private_bot_senders: []
   reply_on_normal: true
   # dws 鉴权看护：启动/每日检查 profiles.json，鉴权过期或剩余不足 renew_days 时自动拉起 dws auth login
   auth_renew_days: 5

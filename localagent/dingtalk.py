@@ -14,6 +14,20 @@ CST = timezone(timedelta(hours=8))
 
 VALID_MODES = ("alert", "at_me", "both")
 
+# 私聊机器人发送者默认名单：报警助手等官方 bot 的播报私聊不采集不处理
+# （私聊仅处理真人消息）；dingtalk.private_bot_senders 可追加扩展
+DEFAULT_PRIVATE_BOT_SENDERS = ("报警助手",)
+
+
+def private_bot_senders(cfg):
+    """私聊机器人发送者名单（默认 + dingtalk.private_bot_senders 扩展）。"""
+    names = list(DEFAULT_PRIVATE_BOT_SENDERS)
+    for n in (cfg.dingtalk.get("private_bot_senders") or []):
+        n = str(n).strip()
+        if n and n not in names:
+            names.append(n)
+    return names
+
 
 def collect_of(groups_cfg, group_name):
     """D1 统一采集判定（设计 §2.1）：groups.yaml 为采集唯一事实源。
@@ -176,7 +190,8 @@ class DwsDingTalk:
 
     async def _poll_private(self, start, end):
         """私聊采集（spike 已验证 dws list-all 可拉全量会话消息）：
-        跳过已配置群聊会话与自己发送的消息，其余单聊消息按私聊分发；
+        跳过已配置群聊会话、自己发送的消息与机器人播报（报警助手等 bot 的
+        私聊不采集，仅处理真人消息），其余单聊消息按私聊分发；
         list-all 混入的未配置群聊会话（singleChat 非真值）按 D1 拒因
         not_configured 丢弃（不落地不进分析）。"""
         hits = 0
@@ -192,6 +207,7 @@ class DwsDingTalk:
         self_name = self.cfg.dingtalk.get("owner_name", "")
         whitelist = self.cfg.dingtalk.get("private_whitelist") or []
         blocklist = self.cfg.dingtalk.get("private_blocklist") or []
+        bots = set(private_bot_senders(self.cfg))
         for conv in (data.get("result", {}).get("conversationMessagesList") or []):
             conv_id = conv.get("openConversationId") or conv.get("conversationId") or ""
             if conv_id and conv_id in group_conv_ids:
@@ -205,6 +221,10 @@ class DwsDingTalk:
                 sender = m.get("sender") or ""
                 if self_name and sender == self_name:
                     continue  # 自己发的消息不采集
+                # 机器人播报私聊（报警助手等）不采集：仅处理真人消息；
+                # 静默跳过同 blocklist——重叠窗口回退下无 msg_id 落地锚点，审计会重复刷屏
+                if sender in bots:
+                    continue
                 # D1 私聊联系人过滤（可选）：blocklist 精确排除，whitelist 存在时仅采白名单；
                 # 静默跳过不落库——被过滤消息无 msg_id 去重锚点，审计会在重叠窗口重复刷屏
                 if blocklist and sender in blocklist:

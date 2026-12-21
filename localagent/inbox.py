@@ -10,11 +10,28 @@ Phase 1 为读视图：动作仍留在旧页（/alerts /replies /private /authli
 import json
 from datetime import datetime, timedelta
 
-from .dingtalk import CST
+from .dingtalk import CST, private_bot_senders
 
 # 采集/路由阶段被跳过的消息（run_id 为空）：冷却/过期/重复/非本人/无关闲聊
 SKIP_RULES = ("cooldown", "stale_backfill", "stale_delivery", "duplicate_alert",
               "broadcast_not_my_owner", "unrecognized", "private_irrelevant")
+
+
+def eff_time_of(msg):
+    """消息主时间（与 /alerts 钉群消息清单同一语义）：正文「预警时间」→
+    钉群消息时间 msg_time → 采集时间 received_at。dws 延迟回填的老消息
+    按真实消息时间归位，不占近期窗口（用户指令：钉群消息仅展示最近 3 天、
+    按最新时间倒序）。返回 "YYYY-MM-DD HH:MM:SS" 可字符串比较。"""
+    from .correlate import alert_time_of
+    if not isinstance(msg, dict):
+        msg = dict(msg)
+    at = alert_time_of(msg.get("source_text") or "")
+    if at:
+        return at + ":00"
+    mt = (msg.get("msg_time") or "").strip().replace("T", " ")
+    if len(mt) >= 16:
+        return mt[:19] if len(mt) >= 19 else mt + ":00"
+    return (msg.get("received_at") or "")[:19].replace("T", " ")
 
 # 统一状态 → (文案, 徽标 class, 状态分组)。分组对应筛选下拉：
 # pending 待处理 / reply 待确认回复 / auth 待授权执行 / done 已闭环 / ignored 已忽略
@@ -114,7 +131,10 @@ def collect(db, cfg, source="", itype="", state="", kw="", days=3, limit=2000):
     构成消息中枢两大分类；at_me/alert 为兼容旧链接的子集筛选）；
     itype: ""/consult/execute；state: 状态分组
     ""/pending/reply/auth/done/ignored；kw 关键词；days 时间窗（0=全部 30 天）。
-    返回 (items, total)：items 已按 received_at 倒序 + 需人工介入置顶。"""
+    窗口与排序均按消息主时间 eff_time_of（预警时间→钉群消息时间→采集时间）：
+    dws 延迟回填的老消息不再占据近期窗口（用户指令：仅展示最近 3 天、
+    按最新时间倒序）；机器人播报私聊（报警助手等）不属于待处理消息，全视图排除。
+    返回 (items, total)：items 已按主时间倒序 + 需人工介入置顶。"""
     from .intent import intent_of
     days = days if days in (1, 3, 7, 30) else 3
     cutoff = (datetime.now(CST) - timedelta(days=days)).isoformat(timespec="seconds")
@@ -127,9 +147,16 @@ def collect(db, cfg, source="", itype="", state="", kw="", days=3, limit=2000):
         args.append(f"%{kw}%")
     if source == "private":
         sql += " AND m.conversation_type='private'"
+    bots = [f"私聊:{b}" for b in private_bot_senders(cfg)]
+    if bots:
+        sql += f" AND m.group_name NOT IN ({','.join('?' for _ in bots)})"
+        args.extend(bots)
     sql += " ORDER BY m.received_at DESC, m.rowid DESC LIMIT ?"
     args.append(limit)
     rows = [dict(r) for r in db.q(sql, *args)]
+    # 主时间窗口：received_at 预筛为超集（消息时间≤采集时间），此处按主时间收紧
+    cutoff_cmp = cutoff[:19].replace("T", " ")
+    rows = [r for r in rows if eff_time_of(r) >= cutoff_cmp]
 
     # 私聊待回复过期阈值（渲染期计算，与 /private 一致，不写库）
     ign_days = int(cfg.agent.get("storage", {}).get("private_ignored_days", 30))
@@ -178,8 +205,10 @@ def collect(db, cfg, source="", itype="", state="", kw="", days=3, limit=2000):
             "state_label": STATE_META[m_state][0], "state_cls": STATE_META[m_state][1],
             "source": m_source, "intent": intent, "intent_type": itype_v,
             "severity": severity_of(alert_rows), "why": (why or "")[:120],
+            "eff": eff_time_of(r),
         })
-    # 需人工介入置顶（设计：critical 置顶标红），其余保持时间倒序
+    # 需人工介入置顶（设计：critical 置顶标红），其余按消息主时间倒序
+    items.sort(key=lambda x: x["eff"], reverse=True)
     items.sort(key=lambda x: (x["state"] != "needs_human",))
     return items, len(items)
 
@@ -369,7 +398,8 @@ def state_counts(items):
 
 def private_sessions(db, cfg, kw="", days=30, limit=50, offset=0):
     """消息中枢·私聊分类（一对一单聊）：会话聚合视图（自 /private 页移植，
-    仅 conversation_type='private'，@我群消息归钉群分类不入此视图）。
+    仅 conversation_type='private'，@我群消息归钉群分类不入此视图；
+    机器人播报私聊（报警助手等）不采集也不入此视图，仅真人会话）。
     返回 (rows, total, pend, expd, concl)：pend/expd 按会话的待回复/过期
     草稿计数，concl 会话最近分析结论。"""
     from datetime import datetime as _dt, timedelta as _td
@@ -384,6 +414,10 @@ def private_sessions(db, cfg, kw="", days=30, limit=50, offset=0):
     if days in (1, 3, 7, 30):
         where += " AND m.received_at >= ?"
         args.append((_dt.now(_CST) - _td(days=days)).isoformat(timespec="seconds"))
+    bots = [f"私聊:{b}" for b in private_bot_senders(cfg)]
+    if bots:
+        where += f" AND m.group_name NOT IN ({','.join('?' for _ in bots)})"
+        args.extend(bots)
     total = db.one(f"SELECT COUNT(DISTINCT m.group_name) c FROM messages m "
                    f"WHERE {where}", *args)["c"]
     rows = [dict(r) for r in db.q(
