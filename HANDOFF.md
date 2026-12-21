@@ -808,3 +808,18 @@ PRIVATE_FILTER 混含 at_me_direct）；②私聊收件箱与消息中枢边界�
 - Phase 3（后续批次）：收件箱动作区迁移 → 旧页重定向 → 导航收敛。
 - 待真实验证：/inbox?source=group 与 ?source=private 渲染、/private
   重定向、报警中心按钮 gating 真实效果。
+
+### 真实数据验证（批次七交付后，2026-12-21 10:02 重启）
+- 重启按用户指令直接中断执行中 run：V14 自愈正确标记 run-211407ffbd0a
+  failed「进程重启，执行中断（PRD 12.8）」，26 秒后游标回退自动重分析
+  （run-2410e20456cd @10:02:22）。
+- /inbox 两大分类真实验证：默认页 tabs（全部/钉群消息/私聊消息）渲染；
+  ?source=group 仅钉群消息（改签审计报警群/改签底座质量监控，无私聊）；
+  ?source=private 仅一对一单聊会话（报警助手，@我群不在）。
+- /private 307 重定向到 /inbox?source=private；/private/conv?sess=答疑群
+  正确拒绝（非一对一私聊会话，引导去钉群分类）；私聊:报警助手正常钻入。
+- 导航无独立私聊收件箱入口；/dev 页空态（dev_requests=0，机器猪悬挂行
+  已清）；报警中心「登记为需求」按钮对 run-155093cb8eed（normal=False +
+  tech_requirement 建议）正确渲染，通知类 run 无按钮。
+- 拒采审计聚合：未配置群（出海订单监控等）全部按 not_configured 拒绝，
+  机器猪误采问题未复发。服务重启后零新增 traceback。
