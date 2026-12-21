@@ -240,7 +240,8 @@ async def main():
           and "报警全量 + @我 都采集" in h)
     check("collect_desc 展示", "值班答疑" in h)
     check("停用群标注实际不采集", "实际不采集" in h)
-    check("私聊采集状态行", "私聊采集：开启（默认）" in h and "/private" in h)
+    check("私聊采集状态行", "私聊采集：开启（默认）" in h
+          and "/inbox?source=private" in h)
     check("添加群提示含 at_me 语义", "at_me=@我专项" in h)
 
     print(f"\nOK {sum(1 for _, ok in PASS if ok)}/{len(PASS)} 项全部通过")

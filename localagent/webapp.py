@@ -1842,7 +1842,7 @@ alert(j.result||j.error||'已发起');location.reload()}catch(e){alert('操作�
                 f"<pre style='margin-top:4px'>{rdr.esc(m['source_text'] or '')}</pre>"
                 f"{block}</div>")
         pend_ids = [d["id"] for d in drafts.values() if d["exec_result"] == "pending_reply"]
-        back = "<a href='/private'>← 返回收件箱</a>"
+        back = "<a href='/inbox?source=private'>← 返回私聊分类</a>"
         js = """<script>
 async function jfetch(u,opt){const r=await fetch(u,opt);if(!r.ok)throw new Error('HTTP '+r.status);return r.json()}
 async function sendReply(id){if(!confirm('确认发送回复？'))return;try{
@@ -2632,7 +2632,7 @@ if(!r.ok)throw new Error('HTTP '+r.status);const j=await r.json();if(j.error)thr
         body += ("<div class='card'><h2>监听范围</h2>"
                  f"<span style='color:#9fb3c0;font-size:12px'>私聊采集："
                  f"{'开启（默认）' if app_ctx.cfg.dingtalk.get('private_collect', True) else '已关闭'}"
-                 "　<a href='/private' style='color:#6db3f2'>去 /private 开关</a></span><br>"
+                 "　<a href='/inbox?source=private' style='color:#6db3f2'>去私聊分类开关</a></span><br>"
                  f"<span class='{'warn' if not listen_all else 'ok'}'>"
                  f"{'仅处理@我的消息（非@我不处理、不展示）' if not listen_all else '监听处理所有告警消息'}</span>"
                  + "　<button class='gray' onclick=\"fetch('/api/settings/listen_all_toggle',"
