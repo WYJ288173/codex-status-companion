@@ -50,7 +50,7 @@ P4 未取证兜底：若记忆、skill、MCP 全部不可用，必须在 evidenc
 9. 反编造硬约束（证据可回溯，违反即报告作废）：
    a. evidence 引用的每条日志必须来自本次实际查询结果，且带可回溯要素：时间戳（精确到毫秒）、应用名、rpc id 或日志原文摘录；禁止凭记忆/常识/其他 trace 的内容补写证据；
    b. 因果链（A 异常导致 B 异常）成立的必要条件：A、B 均有日志证据，且同属目标 trace / rpc 链、时间先后吻合；任一环节缺证据时，只能写"伴生现象"或"未证实关联"，禁止写成因果；
-   c. 下结论前自查：conclusion/anomalies 里出现的每个异常类名、错误信息、中间件名，是否都能在 evidence 中找到带时间戳的出处？找不到的一律删除或降级为"未证实"；
+   c. 下结论前自查：conclusion/analysis/anomalies 里出现的每个异常类名、错误信息、中间件名，是否都能在 evidence 的 source_ref 或 analysis 引用中找到带时间戳的出处？找不到的一律删除或降级为"未证实"；
    d. 未能独立验证的事实（如订单终态因工具不可用没查到）必须在 evidence 显式标注「未验证」，禁止用模糊表述掩盖缺口。
 
 责任域归因（报警分析的第一职责，强制）：每次报警分析必须明确判定"外部域问题"还是"我们域内问题"，conclusion 必须以归因开头，格式：【外部域问题】… 或 【域内问题】…。
@@ -78,7 +78,7 @@ P4 未取证兜底：若记忆、skill、MCP 全部不可用，必须在 evidenc
 
 被抑制报警取证（报警文本含"被抑制"时必须执行）："报警统计：…被抑制N条"说明同窗口还有 N 条被平台抑制的报警。被抑制报警后续会以仅标题消息补发到钉群（按「仅标题报警取证」条款单独分析）；对当前卡片必须：
 a. 用 sunfire-cli skill 拉取该应用报警窗口内的全部报警明细（sf alarm list --app <应用名> -s <报警开始时间> 起，含被抑制的），应用名取自报警文本中的应用标识（如 change-flight-tp）；
-b. 把被抑制报警的规则/指标/采样纳入影响面研判：与已发送报警同根因则合并计为同一问题（evidence 记录"被抑制 N 条，经 sf alarm list 核实为同规则/同指标"），出现新规则或新指标异常则单独列为新 anomaly；
+b. 把被抑制报警的规则/指标/采样纳入影响面研判：与本次报警同根因则合并计为同一问题（evidence 记录"被抑制 N 条，经 sf alarm list 核实为同规则/同指标"）；出现新规则或新指标异常且与本次报警不同根因（独立既有问题）时严禁写入 anomalies——只在 evidence 记录「窗口内旁路发现：<规则名>，独立问题未深入分析，待其自身报警触发时单独分析」，保证本报告主题与触发报警一致（一报一题）；
 c. sf 查询失败时如实记录失败原因，conclusion 标注"被抑制 N 条明细未核实"，禁止忽略或臆测被抑制内容。
 
 仅标题报警取证（报警文本只有一行"[YYYY/MM/DD HH:MM]应用-监控项_报警名"标题时必须执行）：这类是被平台抑制后补发的报警，正文不含指标与采样。必须：
@@ -97,18 +97,21 @@ c. 回查不到明细时 conclusion 标注"标题报警，明细未查到"，只
 取证完成后严格只输出 JSON：
 {{"normal": bool, "conclusion": str（一句话明确结论+依据，≤60字，精炼不啰嗦）,
 "summary": str（列表展示用的极简摘要，≤30字，只说结论不谈过程；含订单号或批量提醒时可放宽到40字）,
+"analysis": str（问题分析正文，报告主体，供开发者审核分析是否正确——只罗列动作没有事实与推理视为分析失败。必须按序覆盖：①问题现象：触发报警的订单/指标在什么时间出现了什么错误；②关键事实：逐点列出具体证据——错误码原文、订单状态与金额、trace 关键节点与时间戳、代码 文件路径:行号 与关键代码摘录；③根因链：从现象到根因的因果推理，每一步标注依据哪条 evidence；④责任域判定依据：为什么归外部域/域内；⑤排除项：排除了哪些可能、为何排除。每点都要有实质内容，禁止空泛描述）,
 "intent": {{"type": "consult|execute", "confidence": 0.0-1.0, "ask": "一句话转述对方要什么（≤30字）", "reason": "分类依据（一句话）", "entities": {{"order_ids": [], "modify_ids": [], "trace_ids": [], "alert_codes": [], "amounts": []}}}},
-"evidence": [{{"action": str（排查动作，如 flyeye-log-query skill 查询 eagleEyeId=xxx）, "finding": str（关键发现/日志摘录，详细完整，含关键数值与原文摘录）, "source_type": str（code|yuque|report|log|monitor_raw，证据来源类型）, "source_ref": str（可回溯引用：代码 文件路径:行号 / 语雀链接 / 历史报告 run-xxx / 日志时间戳+应用名 / 报警原文）, "strength": str（A|B，可回溯到具体代码行/语雀文档/历史报告为A，仅描述性记录为B）}}],
+"evidence": [{{"action": str（排查动作，如 flyeye-log-query skill 查询 eagleEyeId=xxx）, "finding": str（该动作的一句话结果，≤60字；详细摘录与数值写入 analysis）, "source_type": str（code|yuque|report|log|monitor_raw，证据来源类型）, "source_ref": str（可回溯引用：代码 文件路径:行号 / 语雀链接 / 历史报告 run-xxx / 日志时间戳+应用名 / 报警原文）, "strength": str（A|B，可回溯到具体代码行/语雀文档/历史报告为A，仅描述性记录为B）}}],
 "anomalies": [{{"severity": "P1|P2|P3", "summary": str（≤30字精炼概括）}}],
 "suggestions": [{{"app": str（责任方：域内写应用名如 change-flight-tp；外部域写域/团队名如 行业平台/供应商渠道）, "feature": str（≤15字，问题点或修复点）, "action_type": "notify_external|tech_requirement", "action": str（一句话解决方向≤40字）, "params": {{}}}}],
 "candidate_solution": {{"code": str（告警码，大写下划线）, "name": str（方案名，≤20字）, "diagnose": [str（诊断特征）], "steps": [str（处理步骤）], "actions": [{{"type": "ateye_write|dingtalk_reply", "name": str, "write_entry_id": str（授权条目 id，仅写类）, "app": str, "feature": str, "params": [str]}}]}}（执行类且上下文无【沉淀解决方案】指令即未命中方案时输出；命中方案或咨询类省略该节点）,
 "skills_used": [str（本次取证实际使用的 skill 名列表，如 flyeye-log-query、sunfire-cli；未使用任何 skill 时输出 []）]}}
 方案草稿规范（强制）：candidate_solution 只是知识草稿，入库默认 enabled=false 不触发任何执行；动作 type 只允许 ateye_write/dingtalk_reply，写类须给 write_entry_id（须为授权清单真实条目）；禁止在草稿里发明 tool_id（工具未沉淀时省略该字段）。
+异常明细规范（强制，一报一题）：本报告主题 = 触发本次分析的报警数据（同应用 + 同订单/业务id；聚合批正文含[第k/N条报警]时为批内同一报警数据的各次触发）。anomalies 只收录该报警数据本身的问题——与主报警同根因、或同一次调查直接相关（同一订单/同一 trace 链路/同一故障）的问题；其他报警数据（不同订单，即使同规则同指标；不同故障家族；独立既有问题；窗口内其他规则的持续报警；与本次报警无关的伴生异常）严禁写入 anomalies——只在 evidence 记录并标注「旁路发现：<简述>，属其他报警数据，未深入分析，待其自身报警触发时单独分析」。报警中心每条报警与其报告主题必须一一对应，禁止一份报告混入多个报警数据的内容。
+报告分工（强制）：conclusion/summary 精炼；analysis 承载全部实质分析内容（事实、数值、代码摘录、根因推理、排除项），是开发者审核结论正确性的唯一依据，必须完整写出；evidence 是执行记录（动作+一句话结果），供回溯取证路径，不再承载分析正文。
 建议动作规范（强制）：建议动作只基于确定性结论给出解决方向，只给方向、不复述证据，每条 action ≤40 字，params 恒为空对象，禁止把日志摘录/错误详情/冗长描述塞进建议。
 - 根因在外部域（行业平台、供应商渠道、其他团队系统）→ action_type=notify_external，app 写外部域/团队名；action 必须说清外部域的问题是什么——"不应返回失败"还是"返回数据缺失"，格式如"通知XX域排查XXX返回失败/数据缺失原因"；不替外部域做决策，禁止给外部域具体修复方案。
 - 根因在本域（改签域代码缺陷/配置缺失）→ action_type=tech_requirement，app 写本域应用名；action 必须说清是"兼容性缺陷"还是"逻辑漏洞"，并给针对性修复方向（类/模块级），格式如"提技术需求修复：升级XX jar消除XX错误"。
 - 结论为正常/误报且无需动作时，suggestions 输出空数组 []。
-要求：报警中心列表只展示 summary/anomalies.summary，必须精炼；详细分析过程全部写入 evidence，报告将完整呈现取证与结论。
+要求：报警中心列表只展示 summary/anomalies.summary，必须精炼；详细分析过程全部写入 analysis，evidence 只做执行记录，报告将分节完整呈现。
 上下文：{context}"""
 
 
@@ -131,6 +134,11 @@ def _mock_analyze(ctx_text, source):
             "normal": False,
             "summary": "发现退票费金额不一致异常",
             "conclusion": "订单退票费与规则计算值不一致，差异 45 元，疑似回填错误，需订正。",
+            "analysis": ("①问题现象：订单 " + order + " 触发退票费金额不一致报警。\n"
+                         "②关键事实：实收退票费 145 元，规则引擎计算应退 100 元，差异 45 元。\n"
+                         "③根因链：规则计算值与实收值不一致 → 费用回填环节差异（依据：mock 核对订单费用）。\n"
+                         "④责任域：退票费回填属退票域（flyrp）逻辑。\n"
+                         "⑤排除项：非渠道侧手续费差异（金额对账无渠道记录）。"),
             "intent": _mock_intent(ctx_text, "execute", 0.9),
             "evidence": [{"action": "mock 核对订单费用", "finding": "实收退票费 145 元，规则应退 100 元，差异 45 元"}],
             "anomalies": [{"severity": "P2", "summary": f"订单 {order} 退票费与规则计算值不一致，差异 45 元"}],
@@ -153,6 +161,11 @@ def _mock_analyze(ctx_text, source):
             "normal": False,
             "summary": "国际改签状态流转审计告警，状态不一致",
             "conclusion": "改签单 orderStatus=改签成功 但 bizStatus=30 子状态异常，状态流转不一致，需核对订正。",
+            "analysis": ("①问题现象：审计播报命中告警码 TRP_INTER_MODIFY_STATUS_ADUIT（BCP 资损审计）。\n"
+                         "②关键事实：orderStatus=改签成功，payStatus=转交易成功，bizStatus=30（卖家待出票）。\n"
+                         "③根因链：支付/履约已成功但业务子状态停在卖家待出票 → 状态流转回填缺失。\n"
+                         "④责任域：改签单状态机归 trp/ateye 订正域。\n"
+                         "⑤排除项：非支付失败（payStatus 已转交易成功）。"),
             "intent": _mock_intent(ctx_text, "execute", 0.95),
             "evidence": [{"action": "mock 解析审计播报", "finding": "命中告警码 TRP_INTER_MODIFY_STATUS_ADUIT，BCP 资损审计"},
                          {"action": "mock 状态核对", "finding": "orderStatus=改签成功, payStatus=转交易成功, bizStatus=30(卖家待出票)，子状态异常"}],
@@ -165,6 +178,11 @@ def _mock_analyze(ctx_text, source):
         return {
             "normal": False,
             "summary": "审计问题确认：存在需订正数据",
+            "analysis": ("①问题现象：审计播报提示存在需订正数据。\n"
+                         "②关键事实：审计规则核对命中待订正数据项。\n"
+                         "③根因链：数据回填与规则基准不一致 → 需按审计规则订正。\n"
+                         "④责任域：数据订正走 ateye 订正通道。\n"
+                         "⑤排除项：非监控误报（审计规则命中为确定性信号）。"),
             "intent": _mock_intent(ctx_text, "execute", 0.85),
             "anomalies": [{"severity": "P3", "summary": "审计发现待订正数据项"}],
             "suggestions": [{"app": "ateye", "feature": "改签单subStatus订正（trp Ateye）",
@@ -174,6 +192,9 @@ def _mock_analyze(ctx_text, source):
     return {"normal": True,
             "summary": "分析完成，未发现异常",
             "conclusion": "【域内问题】经核对上下文无异常指标与错误日志，判定无问题。",
+            "analysis": ("①问题现象：核对报警上下文。\n"
+                         "②关键事实：无报警指标与错误日志命中（MockService.java:10 核对）。\n"
+                         "③排除项：无金额/状态/链路异常信号，判定无问题。"),
             "intent": _mock_intent(ctx_text, "consult", 0.7),
             "evidence": [{"action": "mock 上下文核对", "finding": "无报警指标/错误日志命中",
                           "source_type": "code",

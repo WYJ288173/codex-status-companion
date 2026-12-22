@@ -7,6 +7,7 @@ from . import intent as intentmod
 from . import solutions as solmod
 from .db import new_id, now
 from .matcher import match_alert, parse_sunfire_alert, parse_audit_broadcast, Cooldowns
+from . import matcher
 
 # 不确定表述黑名单：含任一表述的结论禁止自动回复钉群（只能是确定性根因结论）
 UNCERTAIN_MARKERS = ("归因待定", "未证实", "未取到", "未核实", "无法确认",
@@ -53,8 +54,12 @@ class Pipeline:
                               str((msg or {}).get("group", ""))[:50], str(e)[:200])
 
     def _batch_key(self, group, text):
-        """批聚合键：群 + 报警家族。不同故障类型（出票失败 vs 验价no fare 等）各自开批、
-        各产独立的 run/报告/回复，禁止混进同一份报告；同家族短窗内仍合并去刷屏。"""
+        """批聚合键：群 + 报警数据身份。一报一题（V36）：同一订单/业务id 触发的多条报警
+        = 同一条报警数据 = 一个 run/一份报告，不同订单绝不混入同一份报告；
+        聚合型报警（无业务id）退回报警家族维度（V34 行为）。"""
+        oid = matcher.alert_oid_of(text)
+        if oid:
+            return f"{group}::oid:{oid}"
         fam = correlate.family_key(text)
         return f"{group}::{fam}" if fam else f"{group}::misc"
 
@@ -158,7 +163,32 @@ class Pipeline:
                               matched_rule="stale_delivery", run_id=None,
                               source_text=msg["text"])
                     return {"handled": False, "reason": "stale_delivery"}
-                # 同报警去重：同家族+同预警时间已有分析 run，不重复分析回复
+            # 报警数据级去重（一报一题，V36）：同一订单/业务id 的重复报警归并进既有 run，
+            # 不再开新分析——同一条报警数据只对应一次分析、一份报告；
+            # 归并范围 = 分析中/已成功（running/success）且在去重窗内，上次分析失败的照常重新分析。
+            # 窗口时长 notify.dedup_minutes（默认 240 分钟）可配。
+            _oid = matcher.alert_oid_of(msg["text"])
+            if _oid and not audit_parsed:
+                from datetime import datetime as _dt, timedelta as _td, timezone as _tz
+                _dedup_min = int(self.cfg.notify.get("dedup_minutes", 240))
+                _cut = (_dt.now(_tz(_td(hours=8))) - _td(minutes=_dedup_min)).isoformat(timespec="seconds")
+                _r = db.one("SELECT run_id, status FROM runs WHERE alert_oid=? AND started_at > ? "
+                            "ORDER BY started_at DESC LIMIT 1", _oid, _cut)
+                if _r and _r["status"] in ("running", "success"):
+                    db.insert("messages", ignore=True, msg_id=msg["msg_id"],
+                              group_name=msg["group"], sender=msg["sender"],
+                              received_at=now(), msg_time=msg.get("msg_time") or None,
+                              matched_entry_id=entry["id"],
+                              matched_rule="duplicate_alert", run_id=_r["run_id"],
+                              source_text=msg["text"])
+                    db.audit("task", "alert_merged", msg["group"],
+                             f"oid={_oid} 归并到既有报警数据 {_r['run_id']}({_r['status']})",
+                             _r["run_id"])
+                    return {"handled": False, "reason": "duplicate_alert",
+                            "run_id": _r["run_id"], "merged": True}
+            # 同报警去重（仅无业务id 的聚合型报警）：同家族+同预警时间已有分析 run 不重析；
+            # 有业务id 的报警走上方报警数据级去重，同时间同家族但不同订单 = 不同报警数据不得误伤
+            if _at and not audit_parsed and not _oid:
                 _fam = correlate.family_key(msg["text"])
                 if _fam:
                     for _r in db.q("SELECT source_text FROM messages WHERE run_id IS NOT NULL "
@@ -173,7 +203,8 @@ class Pipeline:
                                       matched_rule="duplicate_alert", run_id=None,
                                       source_text=msg["text"])
                             return {"handled": False, "reason": "duplicate_alert"}
-            cd_key = f"{msg['group']}:{(parsed or {}).get('app') or ''}"
+            # 报警数据身份进冷却维度：同订单快速重复报警互相抑制；不同订单互不误伤（各是各的报警数据）
+            cd_key = f"{msg['group']}:{(parsed or {}).get('app') or ''}:{_oid or ''}"
             # 聚合窗口开启时 cooldown 在开批时判定（见下），窗口内报警进批不丢弃
             if not (self._agg_minutes() > 0 and not audit_parsed) and self.cooldowns.hit(cd_key):
                 db.insert("messages", ignore=True, msg_id=msg["msg_id"],
@@ -225,8 +256,8 @@ class Pipeline:
                 "pre_intent": ({"type": pre_label, "reason": pre_reason}
                                if pre_label in ("consult", "execute") else None)}
 
-        # 同群聚合窗口：短时间连续「同家族」报警合并为一次分析、一条统一回复，避免逐条刷屏；
-        # 报警家族不同的消息各开各批（出票失败与验价no fare 不混报告）；
+        # 同群聚合窗口：同一「报警数据」（同订单/业务id）短窗内多条报警合并为一次分析、
+        # 一条统一回复；不同报警数据（不同订单/不同家族）各开各批、各产独立 run/报告；
         # @我 与审计播报即时处理不聚合；no_aggregate（模拟注入）直通
         agg_min = self._agg_minutes()
         if (agg_min > 0 and trigger == "dingtalk_alert" and not audit_parsed
@@ -234,9 +265,12 @@ class Pipeline:
             bkey = self._batch_key(msg["group"], msg["text"])
             b = self._batches.get(bkey)
             if b is None:
-                # 开批冷却带家族维度：同群不同故障类型互不抑制，各自开批各自分析
-                fam = correlate.family_key(msg["text"])
-                cd_key = f"{msg['group']}:{(parsed or {}).get('app') or ''}:{fam or 'misc'}"
+                # 开批冷却带报警数据维度：同订单重复报警互相抑制；不同订单/家族互不误伤
+                _boid = matcher.alert_oid_of(msg["text"])
+                cd_key = (f"{msg['group']}:{(parsed or {}).get('app') or ''}:oid:{_boid}"
+                          if _boid else
+                          f"{msg['group']}:{(parsed or {}).get('app') or ''}:"
+                          f"{correlate.family_key(msg['text']) or 'misc'}")
                 if self.cooldowns.hit(cd_key):
                     db.insert("messages", ignore=True, msg_id=msg["msg_id"],
                               group_name=msg["group"], sender=msg["sender"],
@@ -288,10 +322,11 @@ class Pipeline:
         run_id = new_id("run")
         # D3：预判粗标签以批内第一条为准（合并文本共用一个 run/意图）
         pre = first.get("pre_intent") or {}
+        # 报警数据身份随 run 落库（一报一题）：同订单后续重复报警按 alert_oid 归并
         db.insert("runs", run_id=run_id, task_id=first["entry"]["id"], trigger_type=trigger,
                   source=msg["group"], status="running", engine=None, engine_version=None,
                   started_at=now(), finished_at=None, report_path=None, error_msg=None,
-                  source_text=text)
+                  source_text=text, alert_oid=matcher.alert_oid_of(text))
         conv_id = next((g.get("id") for g in self.cfg.groups
                         if g.get("name") == msg["group"]), "") or ""
         for it in items:

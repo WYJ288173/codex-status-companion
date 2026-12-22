@@ -42,16 +42,18 @@ def _short_url(url):
 
 # ---------------- 报告解析 ----------------
 
-_SECTIONS = {"结论": "conclusion_text", "排查过程与证据": "evidence_text",
+_SECTIONS = {"结论": "conclusion_text", "问题分析": "analysis_text",
+             "排查执行记录": "evidence_text", "排查过程与证据": "evidence_text",
              "异常明细": "anomalies_text", "建议动作": "suggestions_text",
              "审计摘要": "audit_text"}
 
 
 def parse_report_md(text):
-    """解析旧版报告 Markdown（无 JSON 侧车时兼容用）。"""
+    """解析旧版报告 Markdown（无 JSON 侧车时兼容用）。
+    新版结构（V36）：问题分析正文 + 排查执行记录；旧版「排查过程与证据」仍按证据解析。"""
     data = {"title": "", "ts": "", "source": "", "engine": "", "verdict": "",
-            "conclusion": "", "evidence": [], "anomalies": [], "suggestions": [],
-            "audit": [], "evidence_warning": ""}
+            "conclusion": "", "analysis": "", "evidence": [], "anomalies": [],
+            "suggestions": [], "audit": [], "evidence_warning": ""}
     cur = None
     buf = {}
     for line in (text or "").splitlines():
@@ -74,6 +76,8 @@ def parse_report_md(text):
         return [x.strip() for x in buf.get(field, []) if x.strip()]
 
     data["conclusion"] = " ".join(lines("conclusion_text"))
+    _an = lines("analysis_text")
+    data["analysis"] = "\n".join(x.lstrip("- ") for x in _an) if _an else ""
     for ln in lines("evidence_text"):
         m = re.match(r"^-\s*【(.*?)】(.*)$", ln)
         if m:
@@ -106,6 +110,7 @@ def load_report(workspace, rel_path):
             d.setdefault("anomalies", [])
             d.setdefault("suggestions", [])
             d.setdefault("audit", [])
+            d.setdefault("analysis", "")
             d["_src"] = "json"
             return d
         except Exception:
@@ -162,6 +167,11 @@ def render_report_html(data, rel_path=""):
         (f"<div class='warn' style='margin-top:8px;font-size:12px'>{esc(warn)}</div>" if warn else ""),
         "</div>",
     ]
+    analysis = data.get("analysis") or ""
+    if analysis:
+        html.append("<div class='card'><h2>问题分析</h2>"
+                    f"<pre style='white-space:pre-wrap;margin:0;font-size:13px;"
+                    f"line-height:1.6'>{esc(analysis)}</pre></div>")
     an = data.get("anomalies") or []
     rows = "".join(
         f"<tr><td><span style='color:{SEV_COLOR.get(a.get('severity'), '#e6edf3')}'>"
@@ -180,7 +190,7 @@ def render_report_html(data, rel_path=""):
             f"<details><summary style='cursor:pointer;color:#e6edf3;font-size:13px'>"
             f"<b style='color:#7ee7b0'>{i}.</b> {action}</summary>"
             f"<pre style='margin:6px 0 0'>{finding}</pre></details></div>")
-    html.append("<div class='card'><h2>排查证据（%d 步，点击展开详情）</h2>%s</div>"
+    html.append("<div class='card'><h2>排查执行记录（%d 步，点击展开）</h2>%s</div>"
                 % (len(ev), "".join(tl) or "<p style='color:#9fb3c0'>无取证记录</p>"))
     sug = data.get("suggestions") or []
     run_id = data.get("run_id") or ""

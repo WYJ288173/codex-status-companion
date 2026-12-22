@@ -67,12 +67,12 @@ class AggCfg:
 cfg = AggCfg()
 p = Pipeline(cfg, db, Notifier(cfg, db), FakeDing())
 base = datetime.now(TZ8) - timedelta(minutes=6)
+# V36 一报警数据一报告：3 条报警同一订单（同一报警数据的多次触发）聚合为一个 run
+ORDER = "10054069668141"
 texts = [
-    alert_text(base, "改签底座-改签预定指标", "【国内旗舰店】-成功率", "5762479886"),
-    alert_text(base + timedelta(minutes=2), "改签底座-改签预定指标", "【国内旗舰店】-成功率",
-               "10054069668141"),
-    alert_text(base + timedelta(minutes=5), "改签底座-offer生单指标", "国内-offer生单成功率",
-               "10054069668141"),
+    alert_text(base, "改签底座-改签预定指标", "【国内旗舰店】-成功率", ORDER),
+    alert_text(base + timedelta(minutes=2), "改签底座-改签预定指标", "【国内旗舰店】-成功率", ORDER),
+    alert_text(base + timedelta(minutes=5), "改签底座-offer生单指标", "国内-offer生单成功率", ORDER),
 ]
 rs = []
 for i, t in enumerate(texts):
@@ -103,13 +103,25 @@ check("聚合回复含全部预警时间",
       all(f"{(base + timedelta(minutes=m)).strftime('%H:%M')}" in md for m in (0, 2, 5)), md[:200])
 check("回复无空行（紧凑格式）", "\n\n" not in md, repr(md[:120]))
 
-# 窗口关闭后 cooldown 仍生效（300 秒内新开批被拦）
-r_cd = asyncio.run(p.process({"msg_id": "b9", "group": "g1", "sender": "sunfire",
-                              "text": alert_text(base + timedelta(minutes=3),
-                                                 "改签底座-改签预定指标", "【国内旗舰店】-成功率",
-                                                 "6666666666666"),
-                              "at_me": False}))
-check("聚合后冷却期内新报警走 cooldown", r_cd.get("reason") == "cooldown", str(r_cd))
+# V36 去重窗内同订单重复报警：归并到既有报警数据 run，不重析；
+# 不同订单是另一条报警数据，各自开批不被误伤
+r_dup = asyncio.run(p.process({"msg_id": "b9", "group": "g1", "sender": "sunfire",
+                               "text": alert_text(base + timedelta(minutes=3),
+                                                  "改签底座-改签预定指标", "【国内旗舰店】-成功率",
+                                                  ORDER),
+                               "at_me": False}))
+check("去重窗内同订单重复报警归并不重析",
+      r_dup.get("reason") == "duplicate_alert" and r_dup.get("merged"), str(r_dup))
+check("归并未新增 run", db.one("SELECT COUNT(*) c FROM runs")["c"] == 1)
+r_new = asyncio.run(p.process({"msg_id": "b10", "group": "g1", "sender": "sunfire",
+                               "text": alert_text(base + timedelta(minutes=4),
+                                                  "改签底座-改签预定指标", "【国内旗舰店】-成功率",
+                                                  "6666666666666"),
+                               "at_me": False}))
+check("不同订单开新批不误伤（另一条报警数据）", r_new.get("batched"), str(r_new))
+check("归并消息挂到既有报警数据 run",
+      db.one("SELECT run_id FROM messages WHERE msg_id='b9'")["run_id"]
+      == db.one("SELECT run_id FROM messages WHERE msg_id='b0'")["run_id"])
 
 # ---------- 2. no_aggregate 直通（模拟注入/@我路径不聚合） ----------
 r_na = asyncio.run(p.process({"msg_id": "na1", "group": "g1", "sender": "sunfire",

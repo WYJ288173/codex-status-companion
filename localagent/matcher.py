@@ -42,6 +42,29 @@ def match_alert(entry, msg):
     return "+".join(passed)
 
 
+def alert_oid_of(text):
+    """提取报警的业务身份（业务id/订单号），作为「报警数据」去重主键（一报一题）：
+    同一订单触发的多条报警 = 同一条报警数据 = 一次分析 = 一份报告。
+    按序匹配：Sunfire 摘要行 [业务id,错误码,错误信息] → 报警 URL 业务id 参数 → 泛化订单号。
+    聚合型报警（无业务身份）返回 None，聚合时退回报警家族维度。"""
+    if not text:
+        return None
+    # Sunfire 摘要行：* [830614785185,C-1-6007,买家确认航班异常,false]
+    for m in re.finditer(r"\[([0-9A-Za-z][0-9A-Za-z_-]{5,24}),[^\],]{1,30},", text):
+        oid = m.group(1)
+        if any(c.isdigit() for c in oid):
+            return oid
+    # 报警明细 URL 中的业务id 参数（URL 编码与明文两种形态）
+    m = re.search(r"(?:%E4%B8%9A%E5%8A%A1id|业务id)=(\d{6,20})", text)
+    if m:
+        return m.group(1)
+    # 泛化订单号（含 @我 提单场景：订单91234567890 / 订单号: 91234567890）
+    m = re.search(r"订单(?:号|ID|id)?\s*[:：]?\s*(\d{6,20})", text)
+    if m:
+        return m.group(1)
+    return None
+
+
 def parse_sunfire_alert(text):
     """从 Sunfire 群报警文本中提取结构化字段；非报警文本返回 None。"""
     if "报警" not in text and "告警" not in text:
@@ -78,6 +101,7 @@ def parse_sunfire_alert(text):
                 rule_name = " · ".join(prev[-2:])
             break
     return {"app": app, "severity": severity,
+            "oid": alert_oid_of(text),
             "sample_ip": m.group(1) if m else None,
             "trace_id": m.group(2) if m else None,
             "metrics": metric_lines[:5], "links": links[:3],

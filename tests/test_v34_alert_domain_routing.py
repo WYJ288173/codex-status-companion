@@ -107,7 +107,7 @@ TICKET = (f"{_t0}\nsunfire\nchange-flight-tp\n改签底座-出票指标\n出票�
 NOFARE = (f"{_t1}\nsunfire\nchange-flight-tp\n改签底座-验价指标\n验价失败量\n"
           "共有1条数据触发[warning]报警，摘要：\n* [国际,3487] 订单91234567891 验价no fare")
 NOFARE2 = (f"{_t2}\nsunfire\nchange-flight-tp\n改签底座-验价指标\n验价失败量\n"
-           "共有1条数据触发[warning]报警，摘要：\n* [国际,3488] 订单91234567892 验价no fare")
+           "共有1条数据触发[warning]报警，摘要：\n* [国际,3488] 订单91234567891 验价no fare")
 
 r1 = asyncio.run(p.process({"msg_id": "t1", "group": "g1", "sender": "sunfire",
                             "text": TICKET, "at_me": False}))
@@ -119,7 +119,7 @@ check("跨家族新批不被同群 cooldown 误伤",
       db.one("SELECT 1 FROM messages WHERE matched_rule='cooldown'") is None)
 r3 = asyncio.run(p.process({"msg_id": "t3", "group": "g1", "sender": "sunfire",
                             "text": NOFARE2, "at_me": False}))
-check("同家族第二条并入同批", r3.get("batched") and r3["batch_size"] == 2, str(r3))
+check("同订单第二条并入同批（同一报警数据）", r3.get("batched") and r3["batch_size"] == 2, str(r3))
 
 asyncio.run(p._flush(p._batch_key("g1", TICKET)))
 asyncio.run(p._flush(p._batch_key("g1", NOFARE)))
@@ -150,11 +150,19 @@ check("出票回复只含出票指标、验价回复只含验价指标（不混�
       str([x[:80] for x in rep_texts]))
 
 _t3 = (_base + timedelta(minutes=3)).strftime("%Y/%m/%d %H:%M")
+# V36：flush 后同订单重复报警按报警数据归并（不重析）；不同订单开新批不被误伤
 NOFARE3 = (f"{_t3}\nsunfire\nchange-flight-tp\n改签底座-验价指标\n验价失败量\n"
-           "共有1条数据触发[warning]报警，摘要：\n* [国际,3489] 订单91234567893 验价no fare")
-r_cd = asyncio.run(p.process({"msg_id": "t4", "group": "g1", "sender": "sunfire",
-                              "text": NOFARE3, "at_me": False}))
-check("flush 后同家族新批仍被 cooldown 抑制", r_cd.get("reason") == "cooldown", str(r_cd))
+           "共有1条数据触发[warning]报警，摘要：\n* [国际,3489] 订单91234567891 验价no fare")
+r_dup = asyncio.run(p.process({"msg_id": "t4", "group": "g1", "sender": "sunfire",
+                               "text": NOFARE3, "at_me": False}))
+check("flush 后同订单重复报警归并不重析", r_dup.get("reason") == "duplicate_alert"
+      and r_dup.get("merged"), str(r_dup))
+check("归并未新增 run", db.one("SELECT COUNT(*) c FROM runs")["c"] == 2)
+NOFARE4 = (f"{_t3}\nsunfire\nchange-flight-tp\n改签底座-验价指标\n验价失败量\n"
+           "共有1条数据触发[warning]报警，摘要：\n* [国际,3490] 订单91234567895 验价no fare")
+r_new = asyncio.run(p.process({"msg_id": "t5", "group": "g1", "sender": "sunfire",
+                               "text": NOFARE4, "at_me": False}))
+check("不同订单开新批不被归并/冷却误伤", r_new.get("batched"), str(r_new))
 
 # ---------- 4. 报警中心失败重试不强制输入意见（源码接线） ----------
 src_web = open(os.path.join(REPO, "localagent", "webapp.py"), encoding="utf-8").read()

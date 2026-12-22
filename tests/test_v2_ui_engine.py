@@ -114,7 +114,7 @@ html = render.render_report_html(d, rel)
 check("渲染含判定徽标与结论置顶", "有问题" in html and "最高级别 P2" in html
       and html.index("bizStatus=30") < html.index("异常明细"), "结论未置顶")
 check("异常明细表格化", "<table>" in html and "国际改签状态流转不一致" in html)
-check("证据时间线可折叠", html.count("<details>") >= 2 and "排查证据（2 步" in html)
+check("证据时间线可折叠", html.count("<details>") >= 2 and "排查执行记录（2 步" in html)
 check("证据默认折叠(无 open)", "<details open" not in html)
 check("建议动作与审计分区", "建议动作" in html and "审计摘要" in html and "subStatus订正" in html)
 check("提供原始 Markdown 入口", "/reports/by-path?p=" + rel in html)
@@ -128,7 +128,9 @@ check("旧报告解析出证据与异常", len(d2["evidence"]) == 2
       and d2["evidence"][0]["action"].startswith("skill:flyeye-log-query")
       and d2["anomalies"][0]["severity"] == "P2", str(d2["evidence"]))
 html2 = render.render_report_html(d2, rel)
-check("旧报告同样渲染为结论置顶页", "有问题" in html2 and "排查证据（2 步" in html2)
+check("旧报告同样渲染为结论置顶页", "有问题" in html2 and "排查执行记录（2 步" in html2)
+check("旧报告渲染问题分析兜底（证据承接）", "问题分析" in html2
+      and "命中 ERROR 日志 3 条" in html2, html2[:200])
 check("报告缺失返回 None", render.load_report(ws, "reports/none/x.md") is None)
 check("None 渲染兜底", "报告不存在" in render.render_report_html(None))
 
@@ -167,7 +169,8 @@ class PCfg:
 
 
 p = Pipeline(PCfg(), db, Notif(), Ding())
-ALERT = "【报警】change-flight-tp 改签 金额不一致 订单号 91234567890 差异45元 P2"
+# 与 v2-2 的 @我 分析用不同订单号：不同报警数据各自分析（同订单会按 V36 归并）
+ALERT = "【报警】change-flight-tp 改签 金额不一致 订单号 88765432100 差异45元 P2"
 r = asyncio.run(p.process({"msg_id": "v2-1", "group": "改签监控群", "sender": "sunfire",
                            "text": ALERT, "at_me": False}))
 check("开关关闭：非@我不处理", not r.get("handled") and r["reason"] == "non_at_me_silent", str(r))
@@ -238,11 +241,13 @@ h2 = html_of("/alerts", msg_page=2)
 check("翻页可用且可回上一页", "msg_page=1" in h2 and "第 2/" in h2)
 rv = html_of("/reports/view", p=rel)
 check("报告渲染页结论先见 + 证据折叠",
-      "有问题" in rv and "排查证据" in rv and "<details>" in rv and "异常明细" in rv)
+      "有问题" in rv and "排查执行记录" in rv and "<details>" in rv and "异常明细" in rv
+      and "问题分析" in rv)
 check("渲染页沿用后台深色主题布局", "LocalAgent 管理页面" in rv and "#0f1417" in rv)
 rep = db.one("SELECT report_id FROM reports_meta WHERE run_id='run-v2'")
 rv2 = html_of("/reports/{report_id}", report_id=rep["report_id"])
-check("报告详情页也是渲染页", "异常明细" in rv2 and "排查证据" in rv2)
+check("报告详情页也是渲染页", "异常明细" in rv2 and "排查执行记录" in rv2
+      and "问题分析" in rv2)
 bad = html_of("/reports/view", p="../../etc/passwd")
 check("越权路径被拒", "非法路径" in bad or "报告不存在" in bad)
 

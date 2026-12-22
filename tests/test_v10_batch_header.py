@@ -62,13 +62,13 @@ class AggCfg:
 cfg = AggCfg()
 p = Pipeline(cfg, db, Notifier(cfg, db), FakeDing())
 
-# ---------- 1. 42 条同规则聚合：头部为计数式，不逐条罗列 ----------
+# ---------- 1. 42 条同订单报警聚合（V36：同一报警数据的多次触发）：头部为计数式，不逐条罗列 ----------
 base = datetime.now(TZ8).replace(second=0, microsecond=0) - timedelta(minutes=4)
 rs = []
 for i in range(42):
     ts = base if i % 2 == 0 else base + timedelta(minutes=2)
     rs.append(asyncio.run(p.process({"msg_id": f"m{i}", "group": "g1", "sender": "sunfire",
-                                     "text": alert_text(ts, f"998590366{i:04d}"),
+                                     "text": alert_text(ts, "9985903660000"),
                                      "at_me": False})))
 check("42 条全部进批", all(r.get("batched") for r in rs) and rs[-1]["batch_size"] == 42)
 

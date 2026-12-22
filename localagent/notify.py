@@ -40,19 +40,27 @@ class Notifier:
         self._sys_notify(text)
 
     def raise_alerts(self, run_id, group, anomalies):
-        pending = []
-        for a in anomalies:
-            alert_id = new_id("al")
-            reopen = (datetime.now().astimezone() + timedelta(minutes=self.reopen_min)).isoformat(timespec="seconds")
-            self.db.insert("alerts", alert_id=alert_id, run_id=run_id, source_group=group,
-                           severity=a.get("severity", "P3"), summary=a.get("summary", ""),
-                           detail=a.get("detail", ""), status="pending",
-                           created_at=now(), acked_at=None, ignore_until=None, reopen_at=reopen)
-            pending.append({"alert_id": alert_id, "severity": a.get("severity"),
-                            "summary": a.get("summary"), "source": group, "run_id": run_id})
-        self.db.audit("ui", "modal_raised", group, f"{len(pending)} alerts", run_id)
+        """一报警数据一报警行（V36）：一个 run = 一条去重后的报警数据，只产一行报警，
+        严重级取批内最高、摘要串联全部异常；报警行与其 run 报告 1:1 对应。"""
+        if not anomalies:
+            return []
+        rank = {"P1": 3, "P2": 2, "P3": 1}
+        sev = max((a.get("severity", "P3") for a in anomalies),
+                  key=lambda s: rank.get(s, 1))
+        parts = list(dict.fromkeys(a.get("summary", "") for a in anomalies
+                                   if a.get("summary")))
+        summary = "；".join(parts) if parts else "未命名异常"
+        detail = "\n".join(a.get("detail", "") for a in anomalies if a.get("detail"))
+        alert_id = new_id("al")
+        reopen = (datetime.now().astimezone() + timedelta(minutes=self.reopen_min)).isoformat(timespec="seconds")
+        self.db.insert("alerts", alert_id=alert_id, run_id=run_id, source_group=group,
+                       severity=sev, summary=summary, detail=detail, status="pending",
+                       created_at=now(), acked_at=None, ignore_until=None, reopen_at=reopen)
+        self.db.audit("ui", "modal_raised", group,
+                      f"1 alert ({len(anomalies)} anomalies)", run_id)
         self._push_modal()
-        return pending
+        return [{"alert_id": alert_id, "severity": sev, "summary": summary,
+                 "source": group, "run_id": run_id}]
 
     def _push_modal(self):
         pending = self.pending()

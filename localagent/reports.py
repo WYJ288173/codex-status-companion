@@ -14,9 +14,9 @@ TPL = """# {title}
 
 {conclusion}
 
-## 排查过程与证据
+## 问题分析
 
-{evidence}
+{analysis}
 
 ## 异常明细
 
@@ -25,6 +25,10 @@ TPL = """# {title}
 ## 建议动作
 
 {suggestions}
+
+## 排查执行记录
+
+{evidence}
 
 ## 审计摘要
 
@@ -59,13 +63,19 @@ def write_report(cfg, db, run_id, result, source, engine, kb_refs=None, audit_li
     evidence = "\n".join(f"- 【{e.get('action')}】{e.get('finding')}" for e in ev) or "- 无取证记录"
     if result.get("evidence_warning"):
         evidence = result["evidence_warning"] + "\n" + evidence
+    # 问题分析正文（V36）：报告主体，供开发者审核；引擎未输出时以证据行承接实质内容兜底展示
+    analysis = result.get("analysis") or ""
+    if not analysis:
+        analysis = ("\n".join(f"- {e.get('finding')}" for e in ev
+                              if e and e.get("finding")) or "- 无")
     anomalies = "\n".join(f"- [{a.get('severity')}] {a.get('summary')}" for a in result.get("anomalies", [])) or "- 无"
     suggestions = "\n".join(_fmt_suggestion(s) for s in result.get("suggestions", []) if s) or "- 无"
     path = os.path.join(rel, f"{run_id}.md")
     with open(os.path.join(cfg.workspace, path), "w", encoding="utf-8") as f:
         f.write(TPL.format(title=f"LocalAgent 分析报告 {run_id}", ts=now(), source=source,
                            engine=engine, verdict=verdict, conclusion=conclusion,
-                           evidence=evidence, anomalies=anomalies, suggestions=suggestions,
+                           analysis=analysis, anomalies=anomalies, suggestions=suggestions,
+                           evidence=evidence,
                            audit="\n".join(audit_lines or []) or "- 见审计日志"))
     try:
         import json as _json
@@ -74,6 +84,7 @@ def write_report(cfg, db, run_id, result, source, engine, kb_refs=None, audit_li
                         "ts": now(), "source": source, "engine": engine, "verdict": verdict,
                         "normal": bool(result.get("normal")), "conclusion": conclusion,
                         "summary": result.get("summary", ""),
+                        "analysis": analysis,
                         "intent": result.get("intent"),
                         "candidate_solution": result.get("candidate_solution"),
                         "evidence": ev, "anomalies": result.get("anomalies", []),

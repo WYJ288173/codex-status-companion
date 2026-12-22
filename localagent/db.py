@@ -56,6 +56,7 @@ AUDIT_ACTIONS = frozenset({
     "alert_ignored", "alert_dedup_ignored", "replies_ignored_all", "feedback",
     "cleanup_expired", "cleanup_private", "archive_old", "purge_year", "enforce_quota",
     "stale_runs_marked_failed", "batch_escalated", "request_purged_dangling",
+    "alert_merged",
     "tool_added", "tool_edited", "tool_saved", "tool_deleted",
     "reanalyze", "rerun_submitted", "manual_trigger_solution",
     "create_requested", "created", "create_failed", "engine_unavailable",
@@ -141,8 +142,14 @@ class DB:
                 self.conn.execute(f"ALTER TABLE messages ADD COLUMN {col} TEXT")
             except Exception:
                 pass
+        # 报警数据身份（V36 一报一题）：run 与其报警业务id 绑定，供同订单重复报警归并查询
+        try:
+            self.conn.execute("ALTER TABLE runs ADD COLUMN alert_oid TEXT")
+        except Exception:
+            pass
         for idx, sql in [
             ("idx_runs_started", "CREATE INDEX IF NOT EXISTS idx_runs_started ON runs(started_at)"),
+            ("idx_runs_oid", "CREATE INDEX IF NOT EXISTS idx_runs_oid ON runs(alert_oid)"),
             ("idx_alerts_created", "CREATE INDEX IF NOT EXISTS idx_alerts_created ON alerts(created_at)"),
             ("idx_msgs_received", "CREATE INDEX IF NOT EXISTS idx_msgs_received ON messages(received_at)"),
             ("idx_auth_ts", "CREATE INDEX IF NOT EXISTS idx_auth_ts ON auth_exec(ts)"),
