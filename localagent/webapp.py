@@ -1654,6 +1654,12 @@ pvtSelUI();
             act_link = (f"<a style='color:#7ee7b0;font-size:12px' "
                         f"href='{rdr.esc(href)}'>{rdr.esc(href_txt)}</a>"
                         if href and href_txt else "")
+            retry_btns = ""
+            if it["state"] == "failed_retry" and m.get("run_id"):
+                retry_btns = (f"<button class='gray' style='font-size:11px;padding:1px 8px' "
+                              f"onclick=\"inboxRerun('{rdr.esc(m['run_id'])}')\">重试分析</button> "
+                              f"<button class='gray' style='font-size:11px;padding:1px 8px' "
+                              f"onclick=\"inboxReanalyze('{rdr.esc(m['run_id'])}')\">补充线索重新分析</button>")
             detail_link = (f"<a style='color:#38bdf8;font-size:12px' "
                            f"href='/inbox/detail?msg_id={_u_quote(m['msg_id'])}'>详情</a>")
             text = (m["source_text"] or "").strip()
@@ -1681,7 +1687,7 @@ pvtSelUI();
                 f"<span style='color:#9fb3c0;font-size:11px' "
                 f"title='消息时间（预警时间/钉群消息时间优先，非采集时间）'>"
                 f"{rdr.esc((it['eff'] or '')[5:16])}</span>"
-                f"{rule_note}<span style='flex:1'></span>{rep_link} {act_link} {detail_link}</div>"
+                f"{rule_note}<span style='flex:1'></span>{rep_link} {retry_btns} {act_link} {detail_link}</div>"
                 f"<div style='margin-top:6px;font-size:13px;color:#9fb3c0'>{preview}</div>"
                 + (f"<div style='margin-top:2px;font-size:11px' class='err'>"
                    f"原因：{rdr.esc(it['why'])}</div>" if it["why"] else "")
@@ -1747,6 +1753,16 @@ const j=await r.json();if(j.error)throw new Error(j.error);
 msgs+=j.messages;runs+=j.runs}catch(e){err=e;break}}
 if(err){alert('部分删除失败：'+err.message+'（已删 '+msgs+' 条），选择已保留可重试');return}
 selSave([]);alert('已删除 '+msgs+' 条消息'+(runs?('，含 '+runs+' 个分析 run'):''));location.reload()}
+async function inboxRerun(run){if(!confirm('按原始报警重新执行分析？'))return;try{
+const r=await fetch('/api/rerun/'+run,{method:'POST'});const j=await r.json();
+if(j.error){alert('失败：'+j.error);return}
+alert('已提交重跑，后台执行中');location.reload()}catch(e){alert('触发失败：'+e.message)}}
+async function inboxReanalyze(run){const note=prompt('补充你的判断/线索（如怀疑原因、订单信息、期望结论），将携带该输入重新触发分析：');
+if(note===null)return;if(!note.trim()){alert('补充信息不能为空');return}try{
+const r=await fetch('/api/reanalyze/'+run,{method:'POST',headers:{'Content-Type':'application/json'},
+body:JSON.stringify({note:note})});const j=await r.json();
+if(j.error){alert('失败：'+j.error);return}
+alert('已触发重新分析：'+j.new_run);location.reload()}catch(e){alert('触发失败：'+e.message)}}
 inboxSelUI();
 </script>"""
         body = ("<h2>消息中枢 · 统一收件箱</h2>" + tabs + flt + stat + bulk_bar

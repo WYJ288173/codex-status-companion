@@ -250,6 +250,15 @@ async def main():
     check("筛选区渲染", "待确认回复" in h and "钉群（@我+报警）" in h and "关键词" in h)
     check("钻入旧页链接", "/replies" in h and "/authlist" in h)
     check("跳过消息带规则注记", "duplicate_alert" in h)
+    check("失败卡提供重试与补充线索按钮（V38）",
+          "inboxRerun('run-v24-4')" in h and "inboxReanalyze('run-v24-4')" in h
+          and "补充线索重新分析" in h, h[h.find("failed"):h.find("failed") + 200]
+          if "failed" in h else "")
+    _src = open(os.path.join(os.path.dirname(__file__), "..", "localagent", "webapp.py"),
+                encoding="utf-8").read()
+    check("reanalyze 消息重定向跟随报警数据链（V38）",
+          "SELECT run_id FROM runs WHERE alert_oid=?" in _src
+          and "alert_oid_of(_run0[\"source_text\"]" in _src)
 
     # ---------- 4. 筛选 ----------
     items, total = ib.collect(db, app.cfg, state="reply")
