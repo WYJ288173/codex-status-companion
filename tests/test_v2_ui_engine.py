@@ -64,6 +64,11 @@ check("策略含异常深挖与代码级根因条款",
       and "类全名.方法名:行号" in engine.PROMPT_TEMPLATE
       and "~/developer/change-flight-tp" in engine.PROMPT_TEMPLATE
       and "代码未定位" in engine.PROMPT_TEMPLATE)
+check("审计播报禁止任何浏览器打开BCP/CheckFree页面",
+      "禁止以任何方式打开 BCP/审计平台 Web 页面" in engine.PROMPT_TEMPLATE
+      and "agent-browser/浏览器打开" in engine.PROMPT_TEMPLATE
+      and "jarvis MCP 未授权/授权失败/不可用时不调用其 authenticate" in engine.PROMPT_TEMPLATE
+      and "「BCP 明细未取证（jarvis 不可用）」" in engine.PROMPT_TEMPLATE)
 
 # ---------- 2. 钉群 Markdown 降噪 ----------
 RAW = ("### 改签履约-审计汇总-告警定时播报" + now()[:16].replace("T", " ") + "\n\n"
