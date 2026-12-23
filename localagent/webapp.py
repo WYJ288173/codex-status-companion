@@ -1098,8 +1098,16 @@ alert(j.ok?('门禁已：'+(j.enabled?'开启':'关闭')):(j.error||'失败'));l
         if not prep:
             return {"error": "原记录不存在"}
         new_run, ctx = prep
-        # 消息卡片 run_id 指向新 run，刷新后状态即显示「分析中」并随新 run 流转
-        db.exec("UPDATE messages SET run_id=? WHERE run_id=?", new_run, run_id)
+        # 消息卡片 run_id 跟随新 run；同报警数据（同业务id）的链式重分析也要跟上——
+        # 否则第一次重分析失败后再次重分析时，卡片仍指向中间失败的 run，结论不可见
+        _run0 = ctx["run0"]
+        from . import matcher as _mt
+        _oid = _run0["alert_oid"] or _mt.alert_oid_of(_run0["source_text"] or "")
+        if _oid:
+            db.exec("UPDATE messages SET run_id=? WHERE run_id=? OR run_id IN "
+                    "(SELECT run_id FROM runs WHERE alert_oid=?)", new_run, run_id, _oid)
+        else:
+            db.exec("UPDATE messages SET run_id=? WHERE run_id=?", new_run, run_id)
         # 分析放后台：客户端断开不再中断分析
         bg.add_task(app_ctx.pipeline._reanalyze_execute, new_run, ctx)
         return {"new_run": new_run}

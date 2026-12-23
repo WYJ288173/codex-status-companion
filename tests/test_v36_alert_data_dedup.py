@@ -208,5 +208,40 @@ check("evidence 降级为执行记录口径",
       "执行记录" in engine.PROMPT_TEMPLATE and "≤60字" in engine.PROMPT_TEMPLATE)
 check("旧排查过程标题已移除", "排查过程与证据" not in engine.PROMPT_TEMPLATE)
 
+# ---------- 9. 引擎边界字段归一（V37：level/description/title/字符串异常/结构化 analysis） ----------
+r_norm = engine._normalize_result({"anomalies": [
+    {"level": "P3", "description": "改签单830614785185回填失败C-1-6007卡单"},
+    "订单91234567890 金额不一致",
+    {"severity": "P2", "summary": "既有规范字段保持原样"},
+    {"title": "TRP支付成功路径以ERROR级别输出空对象日志", "level": "P3", "detail": "d"},
+], "analysis": {"①问题现象": "报警数据[826382259919]", "②关键事实": "C-1-6007回填失败"}})
+check("level/description 归一为 severity/summary",
+      r_norm["anomalies"][0]["severity"] == "P3"
+      and r_norm["anomalies"][0]["summary"].startswith("改签单830614785185"),
+      str(r_norm["anomalies"][0]))
+check("字符串异常转 dict（报警行可读摘要）",
+      r_norm["anomalies"][1] == {"summary": "订单91234567890 金额不一致"},
+      str(r_norm["anomalies"][1]))
+check("规范字段不被动覆盖",
+      r_norm["anomalies"][2] == {"severity": "P2", "summary": "既有规范字段保持原样"},
+      str(r_norm["anomalies"][2]))
+check("title 同样归一为 summary",
+      r_norm["anomalies"][3]["summary"] == "TRP支付成功路径以ERROR级别输出空对象日志"
+      and r_norm["anomalies"][3]["severity"] == "P3",
+      str(r_norm["anomalies"][3]))
+check("结构化 analysis（①-⑤ dict）拍平为正文",
+      r_norm["analysis"] == "①问题现象\n报警数据[826382259919]\n②关键事实\nC-1-6007回填失败",
+      repr(r_norm["analysis"]))
+check("非 dict 输入原样返回", engine._normalize_result(None) is None
+      and engine._normalize_result({"anomalies": None})["anomalies"] is None)
+
+# ---------- 10. reanalyze 新 run 继承报警数据身份（V37：一报一题同样适用于重分析） ----------
+rid2 = asyncio.run(pp.reanalyze(rid1, "报告契约升级后重新生成"))
+check("reanalyze 新 run 落业务id身份",
+      db.one("SELECT alert_oid FROM runs WHERE run_id=?", rid2)["alert_oid"] == O1,
+      str(db.one("SELECT alert_oid FROM runs WHERE run_id=?", rid2)))
+check("reanalyze 完成后旧报警行退出待处理",
+      db.one("SELECT status FROM alerts WHERE run_id=?", rid1)["status"] == "reanalyzed")
+
 print(f"\nOK {sum(1 for _, ok in PASS if ok)}/{len(PASS)} 项全部通过")
 sys.exit(0)

@@ -518,7 +518,7 @@ class Pipeline:
                   trigger_type="reanalyze", source=run0["source"], status="running",
                   engine=None, engine_version=None, started_at=now(),
                   finished_at=None, report_path=None, error_msg=None,
-                  source_text=text)
+                  source_text=text, alert_oid=matcher.alert_oid_of(base_text))
         return run_id, {"run0": run0, "m0": m0, "text": text, "note": note,
                         "audit_parsed": audit_parsed, "codes": codes,
                         "matched_sols": matched_sols}

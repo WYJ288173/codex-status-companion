@@ -446,6 +446,34 @@ def _build_prompt(cfg, ctx_text, pre_type=None):
     return prompt
 
 
+def _normalize_result(result):
+    """引擎 JSON 契约同义字段归一（LLM 输出边界）：level→severity、description/title→summary、
+    字符串异常转 dict、结构化 analysis（①-⑤ 键值 dict）拍平为正文——否则报警行读不到摘要
+    （「未命名异常」）、报告表格出空列、问题分析正文渲染成原始 dict。"""
+    if not isinstance(result, dict):
+        return result
+    if isinstance(result.get("anomalies"), list):
+        norm = []
+        for a in result["anomalies"]:
+            if isinstance(a, str):
+                norm.append({"summary": a})
+                continue
+            if isinstance(a, dict):
+                if not a.get("severity") and a.get("level"):
+                    a["severity"] = a["level"]
+                if not a.get("summary") and (a.get("description") or a.get("title")):
+                    a["summary"] = a.get("description") or a.get("title")
+            norm.append(a)
+        result["anomalies"] = norm
+    an = result.get("analysis")
+    if isinstance(an, dict):
+        result["analysis"] = "\n".join(f"{k}\n{v}" for k, v in an.items()
+                                       if v is not None and str(v).strip())
+    elif isinstance(an, list):
+        result["analysis"] = "\n".join(str(x) for x in an if str(x).strip())
+    return result
+
+
 async def analyze(cfg, db, context: dict, run_id):
     ctx_text = context.get("text", "") + " " + json.dumps(context.get("extra", {}), ensure_ascii=False)
     pre = context.get("extra", {}).get("pre_intent") or {}
@@ -472,6 +500,7 @@ async def analyze(cfg, db, context: dict, run_id):
             if not result.get("evidence"):
                 result["evidence_warning"] = ("⚠️ 引擎给出异常结论但未完成任何取证，结论未经证据验证，仅供参考；"
                                               "请在报警中心点\"重新分析\"补充线索。")
+    result = _normalize_result(result)
     db.audit("engine", "analyze_done", engine, json.dumps(result, ensure_ascii=False)[:500], run_id)
     return result, engine, version
 
