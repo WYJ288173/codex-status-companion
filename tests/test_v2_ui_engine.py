@@ -179,7 +179,11 @@ ALERT = "【报警】change-flight-tp 改签 金额不一致 订单号 887654321
 r = asyncio.run(p.process({"msg_id": "v2-1", "group": "改签监控群", "sender": "sunfire",
                            "text": ALERT, "at_me": False}))
 check("开关关闭：非@我不处理", not r.get("handled") and r["reason"] == "non_at_me_silent", str(r))
-check("开关关闭：非@我不入库", db.one("SELECT * FROM messages WHERE msg_id='v2-1'") is None)
+# V37 采集即落库：静默消息不再消失，带 non_at_me_silent 注记行（中枢显示已忽略），不开 run
+_row = db.one("SELECT matched_rule, run_id FROM messages WHERE msg_id='v2-1'")
+check("开关关闭：非@我带注记入库不开run",
+      _row is not None and _row["matched_rule"] == "non_at_me_silent" and _row["run_id"] is None,
+      str(dict(_row) if _row else None))
 r = asyncio.run(p.process({"msg_id": "v2-2", "group": "改签监控群", "sender": "huayang",
                            "text": "@我 分析这条报警 订单号 91234567890", "at_me": True}))
 check("开关关闭：@我仍处理", r.get("handled") and r.get("run_id"), str(r))

@@ -12,10 +12,13 @@ from datetime import datetime, timedelta
 
 from .dingtalk import CST, private_bot_senders
 
-# 采集/路由阶段被跳过的消息（run_id 为空）：冷却/过期/重复/非本人/无关闲聊
+# 采集/路由阶段被跳过的消息（run_id 为空）：冷却/过期/重复/非本人/无关闲聊。
+# V39 采集即落库后，路由早退分支（暂停/静默/未配置/无匹配）也带上注记 rule，
+# 避免这些「不分析」的行长期顶着「待分析」状态。
 SKIP_RULES = ("cooldown", "stale_backfill", "stale_delivery", "duplicate_alert",
               "broadcast_not_my_owner", "alarm_not_my_owner", "unrecognized",
-              "private_irrelevant")
+              "private_irrelevant", "tasks_paused", "non_at_me_silent",
+              "no_match", "not_configured", "no_read_entry")
 
 
 def eff_time_of(msg):

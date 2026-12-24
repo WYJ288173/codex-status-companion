@@ -991,3 +991,47 @@ anomaly"，导致一次 no fare 调查把 21 小时前的出票长稳报警等�
 - 已知取舍：短窗内不同订单的爆发（如 42 个订单）会各自开批、各自分析
   （串行 worker 排队），符合用户「一报警数据一报告」模型；量大时如需限流
   再加并发上限。
+
+# 交接存档追加（2026-12-24 · V39 采集/落库与分析解耦）
+## 背景
+事故：串行 worker 被一次 58 分钟引擎分析占用（21:18→22:16），期间新到消息只进
+asyncio.Queue 不落库，消息中枢「失明」；30 分钟引擎超时也因主循环同步阻塞未触发。
+用户选定修复方向：**采集/落库与分析解耦**——消息在采集（enqueue）时先落库，
+worker 再忙中枢也实时可见。
+
+## 已交付（37 个测试文件全绿 + 新增 test_v37 14 项）
+1. 【pipeline enqueue】采集即落库（最小行）：matched_rule/run_id/matched_entry_id
+   留空（中枢推导「待分析」）、received_at 取真实到达时刻；flush 标记与
+   自回复回声（"LocalAgent 分析结论"开头）不落库；落库失败降级为只入队
+   （process 兜底插入），采集侧不丢消息。
+2. 【pipeline _mark_msg】process 阶段统一回写：原 12 处 INSERT messages 全部改为
+   UPDATE（仅回写路由/分析列，received_at 不覆盖）；行不存在（直调 process 的
+   模拟注入/测试合成消息）时兜底补插完整行（含会话字段），process 保持独立可用。
+   新增 _conv_fields 统一会话字段口径（私聊带 conv_id，群聊按 groups 反查）。
+3. 【pipeline 早退分支注记】tasks_paused / non_at_me_silent / no_read_entry /
+   not_configured / no_match 原先不落库直接丢弃，现回写注记 rule（中枢可见
+   「已忽略」）；self_reply 分支保持双侧零落库（降噪契约）。
+4. 【inbox SKIP_RULES】上述 5 个新注记规则加入跳过集合，run 为空时推导
+   「已忽略」而非长期顶着「待分析」；webapp _rule_style 补全对应文案。
+5. 【测试】新增 test_v39_collect_persist.py（14 项）：worker 忙时落库可见、
+   分析回写 run_id、received_at 不覆盖、跳过规则回写、兜底插入、回声不落库、
+   flush 透传、私聊会话字段、derive_state 新契约、listen_all 关闭注记；
+   test_v2 「开关关闭：非@我不入库」按新契约翻转为「带注记入库不开 run」。
+
+## 行为变化说明（相对 V36）
+- 消息不再「分析后才可见」：enqueue 即入 messages 表。listen_all=true 下
+  非报警闲聊会以 no_match 注记落库（已忽略），量级由 3 天清理兜底。
+- 采集侧 DB 去重即刻生效：重复流事件在 enqueue 落库后即被 _dispatch_event
+  的 DB 检查拦下（原先是分析后才可见去重）。
+- worker 崩溃/重启时批窗口内消息不再消失，以 NULL 规则行留存为「待分析」。
+- _poll_private 的 hits 计数在 V9 切换 enqueue 时即已失效（返回 None），
+  dws_last_hit 不含私聊命中——遗留，非本次回归。
+
+## 验证
+- 37 个测试文件全绿（含 acceptance 不变）；本次未重启服务，
+  生效需 `bash scripts/stop.sh && bash scripts/start.sh`。
+
+## 遗留（本次未做，另立任务）
+- 30 分钟引擎超时未生效的根因（主循环同步阻塞点）未定位——解耦后
+  中枢失明已消除，但 worker 卡死仍会拖慢分析吞吐。
+- 建议后续：stale running run 看门狗、alert_oid 从分析 summary 回填。

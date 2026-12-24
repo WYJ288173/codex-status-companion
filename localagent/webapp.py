@@ -923,7 +923,10 @@ alert(j.ok?('门禁已：'+(j.enabled?'开启':'关闭')):(j.error||'失败'));l
                        "broadcast_not_my_owner": "归属他人·未分析",
                        "alarm_not_my_owner": "归属他人·未分析",
                        "stale_delivery": "迟到投递·未分析", "duplicate_alert": "重复报警·已分析过",
-                       "stale_backfill": "老消息·未分析"}
+                       "stale_backfill": "老消息·未分析",
+                       "tasks_paused": "任务暂停·未分析", "non_at_me_silent": "非@我静默·未分析",
+                       "not_configured": "群未配置·未分析", "no_read_entry": "读授权缺失·未分析",
+                       "private_irrelevant": "无关闲聊·未分析"}
         msg_out = ""
         for m in msg_rows:
             m = dict(m)

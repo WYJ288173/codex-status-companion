@@ -34,10 +34,78 @@ class Pipeline:
         return int(self.cfg.notify.get("aggregate_minutes", default))
 
     async def enqueue(self, msg):
-        """轮询入口：只入队不分析，采集循环永不被引擎阻塞。"""
+        """轮询入口：只入队不分析，采集循环永不被引擎阻塞。
+        消息在入队前先落库（matched_rule/run_id 留空 → 中枢推导「待分析」），
+        保证 worker 被长分析占用时消息中枢仍实时可见；process 消费后经
+        _mark_msg 回写路由与分析结果。自回复回声不落库（self_reply 降噪，
+        落库会让机器人自身结论被当成新报警反复写回）。"""
         if self.queue is None:
             self.queue = asyncio.Queue()
+        if isinstance(msg, dict) and msg.get("__flush__"):
+            await self.queue.put(msg)
+            return
+        if not (msg.get("text") or "").lstrip("*").strip().startswith("LocalAgent 分析结论"):
+            self._persist_arrival(msg)
         await self.queue.put(msg)
+
+    def _conv_fields(self, msg):
+        """会话字段口径（与 _analyze_items 历史行为一致）：私聊带 conv_id，
+        群聊按 groups 配置反查会话 id。"""
+        conv_type = msg.get("conv_type") or "group"
+        if conv_type == "private":
+            conv_id = msg.get("conv_id") or ""
+        else:
+            conv_id = next((g.get("id") for g in self.cfg.groups
+                            if g.get("name") == msg.get("group")), "") or ""
+        return conv_type, conv_id
+
+    def _persist_arrival(self, msg):
+        """采集即落库（最小行）：received_at 取真实到达时刻，路由/分析列留空。
+        落库失败降级为只入队（老行为：process 时兜底插入），不让消息因
+        DB 抖动在采集侧丢失。"""
+        try:
+            conv_type, conv_id = self._conv_fields(msg)
+            self.db.insert("messages", ignore=True,
+                           msg_id=msg["msg_id"], group_name=msg["group"],
+                           sender=msg.get("sender") or "unknown",
+                           received_at=now(), msg_time=msg.get("msg_time") or None,
+                           matched_entry_id=None, matched_rule=None, run_id=None,
+                           source_text=msg.get("text") or "",
+                           conversation_type=conv_type, conversation_id=conv_id,
+                           reply_target=msg.get("reply_target") or msg.get("group") or "")
+        except Exception as e:
+            self.db.audit("task", "process_error",
+                          (msg.get("group") or "")[:50],
+                          f"arrival_persist_failed: {str(e)[:150]}")
+
+    def _mark_msg(self, msg, entry_id=None, rule=None, run_id=None, parsed_json=None):
+        """process 阶段回写路由/分析结果到采集时已落库的消息行（received_at 不动，
+        保留真实到达时刻）。行不存在（直调 process 的模拟注入等未经 enqueue 的
+        消息）时兜底补插完整行，保持 process 独立可用。"""
+        sets = {}
+        if entry_id is not None:
+            sets["matched_entry_id"] = entry_id
+        if rule is not None:
+            sets["matched_rule"] = rule
+        if run_id is not None:
+            sets["run_id"] = run_id
+        if parsed_json is not None:
+            sets["parsed_json"] = parsed_json
+        n = 0
+        if sets:
+            cols = ", ".join(f"{k}=?" for k in sets)
+            n = self.db.exec(f"UPDATE messages SET {cols} WHERE msg_id=?",
+                             *list(sets.values()), msg["msg_id"])
+        if n == 0:
+            conv_type, conv_id = self._conv_fields(msg)
+            self.db.insert("messages", ignore=True,
+                           msg_id=msg["msg_id"], group_name=msg["group"],
+                           sender=msg.get("sender") or "unknown",
+                           received_at=now(), msg_time=msg.get("msg_time") or None,
+                           matched_entry_id=entry_id, matched_rule=rule, run_id=run_id,
+                           source_text=msg.get("text") or "",
+                           conversation_type=conv_type, conversation_id=conv_id,
+                           reply_target=msg.get("reply_target") or msg.get("group") or "")
 
     async def worker_loop(self):
         """串行消费队列：普通消息走 process，flush 标记触发聚合批分析。"""
@@ -151,10 +219,12 @@ class Pipeline:
         未命中且 at_me 时走 @我 专项分析；否则丢弃。"""
         db = self.db
         if db.get_state("tasks_paused") == "1":
+            self._mark_msg(msg, rule="tasks_paused")
             return {"handled": False, "reason": "tasks_paused"}
-        # 全局静默开关（默认开）：非@我消息不处理、不入库、不展示；
+        # 全局静默开关（默认开）：非@我消息不进分析、只带 non_at_me_silent 注记落库；
         # 后台开启 listen_all 后监听处理所有告警消息（优先于群级 process_mode）。
         if not msg.get("at_me") and not bool(self.cfg.dingtalk.get("listen_all", False)):
+            self._mark_msg(msg, rule="non_at_me_silent")
             return {"handled": False, "reason": "non_at_me_silent"}
         if msg.get("conv_type") == "private":
             return await self._process_private(msg)
@@ -179,12 +249,7 @@ class Pipeline:
                 owner_name = self.cfg.dingtalk.get("owner_name", "华扬")
                 if not msg.get("at_me") and not any(
                         owner_name in (it.get("owner") or "") for it in audit_parsed["items"]):
-                    db.insert("messages", ignore=True, msg_id=msg["msg_id"],
-                              group_name=msg["group"], sender=msg["sender"],
-                              received_at=now(), msg_time=msg.get("msg_time") or None,
-                              matched_entry_id=entry["id"],
-                              matched_rule="broadcast_not_my_owner", run_id=None,
-                              source_text=msg["text"])
+                    self._mark_msg(msg, entry["id"], "broadcast_not_my_owner")
                     return {"handled": False, "reason": "broadcast_owner_not_me"}
             elif not msg.get("at_me"):
                 # 非 @我 的单条告警卡片/核对状态变更通知按归属过滤：卡片看「规则owner」
@@ -202,12 +267,7 @@ class Pipeline:
                         _rc = re.search(r"ruleCode=([A-Za-z0-9_]+)", msg["text"])
                         if _rc:
                             self._clean_taken_over(_rc.group(1), _ma.group(1))
-                    db.insert("messages", ignore=True, msg_id=msg["msg_id"],
-                              group_name=msg["group"], sender=msg["sender"],
-                              received_at=now(), msg_time=msg.get("msg_time") or None,
-                              matched_entry_id=entry["id"],
-                              matched_rule="alarm_not_my_owner", run_id=None,
-                              source_text=msg["text"])
+                    self._mark_msg(msg, entry["id"], "alarm_not_my_owner")
                     return {"handled": False, "reason": "alarm_owner_not_me"}
             # 新鲜度守卫：dws 会延迟回填数小时~数天前的老消息，
             # 预警时间超过 2 小时的老消息只记录不分析，避免老报警反复占据页面
@@ -216,12 +276,7 @@ class Pipeline:
                 from datetime import datetime as _dt, timedelta as _td, timezone as _tz
                 _cutoff = (_dt.now(_tz(_td(hours=8))) - _td(hours=2)).strftime("%Y-%m-%d %H:%M")
                 if _at[:16] < _cutoff:
-                    db.insert("messages", ignore=True, msg_id=msg["msg_id"],
-                              group_name=msg["group"], sender=msg["sender"],
-                              received_at=now(), msg_time=msg.get("msg_time") or None,
-                              matched_entry_id=entry["id"],
-                              matched_rule="stale_backfill", run_id=None,
-                              source_text=msg["text"])
+                    self._mark_msg(msg, entry["id"], "stale_backfill")
                     return {"handled": False, "reason": "stale_backfill"}
             # 迟到投递降噪：预警时间远早于采集时间（默认60分钟）视为迟到投递，
             # 只记录不分析不回复，避免老报警被当成新报警回复到群里
@@ -235,12 +290,7 @@ class Pipeline:
                     _delay_min = 0.0
                 _stale_limit = int(self.cfg.notify.get("stale_delivery_minutes", 60))
                 if _delay_min > _stale_limit:
-                    db.insert("messages", ignore=True, msg_id=msg["msg_id"],
-                              group_name=msg["group"], sender=msg["sender"],
-                              received_at=now(), msg_time=msg.get("msg_time") or None,
-                              matched_entry_id=entry["id"],
-                              matched_rule="stale_delivery", run_id=None,
-                              source_text=msg["text"])
+                    self._mark_msg(msg, entry["id"], "stale_delivery")
                     return {"handled": False, "reason": "stale_delivery"}
             # 报警数据级去重（一报一题，V36）：同一订单/业务id 的重复报警归并进既有 run，
             # 不再开新分析——同一条报警数据只对应一次分析、一份报告；
@@ -254,12 +304,7 @@ class Pipeline:
                 _r = db.one("SELECT run_id, status FROM runs WHERE alert_oid=? AND started_at > ? "
                             "ORDER BY started_at DESC LIMIT 1", _oid, _cut)
                 if _r and _r["status"] in ("running", "success"):
-                    db.insert("messages", ignore=True, msg_id=msg["msg_id"],
-                              group_name=msg["group"], sender=msg["sender"],
-                              received_at=now(), msg_time=msg.get("msg_time") or None,
-                              matched_entry_id=entry["id"],
-                              matched_rule="duplicate_alert", run_id=_r["run_id"],
-                              source_text=msg["text"])
+                    self._mark_msg(msg, entry["id"], "duplicate_alert", _r["run_id"])
                     db.audit("task", "alert_merged", msg["group"],
                              f"oid={_oid} 归并到既有报警数据 {_r['run_id']}({_r['status']})",
                              _r["run_id"])
@@ -275,22 +320,13 @@ class Pipeline:
                         _st = _r["source_text"] or ""
                         if (correlate.family_key(_st) == _fam
                                 and correlate.alert_time_of(_st) == _at):
-                            db.insert("messages", ignore=True, msg_id=msg["msg_id"],
-                                      group_name=msg["group"], sender=msg["sender"],
-                                      received_at=now(), msg_time=msg.get("msg_time") or None,
-                                      matched_entry_id=entry["id"],
-                                      matched_rule="duplicate_alert", run_id=None,
-                                      source_text=msg["text"])
+                            self._mark_msg(msg, entry["id"], "duplicate_alert")
                             return {"handled": False, "reason": "duplicate_alert"}
             # 报警数据身份进冷却维度：同订单快速重复报警互相抑制；不同订单互不误伤（各是各的报警数据）
             cd_key = f"{msg['group']}:{(parsed or {}).get('app') or ''}:{_oid or ''}"
             # 聚合窗口开启时 cooldown 在开批时判定（见下），窗口内报警进批不丢弃
             if not (self._agg_minutes() > 0 and not audit_parsed) and self.cooldowns.hit(cd_key):
-                db.insert("messages", ignore=True, msg_id=msg["msg_id"],
-                          group_name=msg["group"], sender=msg["sender"],
-                          received_at=now(), msg_time=msg.get("msg_time") or None,
-                          matched_entry_id=entry["id"],
-                          matched_rule="cooldown", run_id=None, source_text=msg["text"])
+                self._mark_msg(msg, entry["id"], "cooldown")
                 return {"handled": False, "reason": "cooldown"}
         elif msg["at_me"]:
             entry = authlist.find_read_entry(entries, msg["group"], True)
@@ -299,29 +335,24 @@ class Pipeline:
                 # not_configured；配置了但读授权被收紧（auth_list 直改脱同步）报 unauthorized
                 from .dingtalk import collect_of
                 if collect_of(self.cfg.groups, msg["group"]) in ("at_me", "both"):
+                    self._mark_msg(msg, rule="no_read_entry")
                     return {"handled": False, "reason": "no_read_entry"}
+                self._mark_msg(msg, rule="not_configured")
                 return {"handled": False, "reason": "not_configured"}
             if not any(k in msg["text"] for k in
                        ("分析", "报警", "审计", "订单", "traceId", "异常", "订正", "退票", "改签", "审查", "工单")):
                 self.ding.reply(msg["group"],
                                 "无法识别分析请求。支持用法：@我 + 报警内容 / 订单号 / traceId / 问题描述。")
-                db.insert("messages", ignore=True, msg_id=msg["msg_id"], group_name=msg["group"],
-                          sender=msg["sender"], received_at=now(),
-                          msg_time=msg.get("msg_time") or None,
-                          matched_entry_id=entry["id"], matched_rule="unrecognized", run_id=None,
-                          source_text=msg["text"])
+                self._mark_msg(msg, entry["id"], "unrecognized")
                 return {"handled": False, "reason": "at_me_unrecognized"}
             rule_hit = "at_me_direct"
             trigger, source = "dingtalk_at_me", "audit_group_at_me"
             if self.cooldowns.hit(f"{msg['group']}:atme"):
-                db.insert("messages", ignore=True, msg_id=msg["msg_id"],
-                          group_name=msg["group"], sender=msg["sender"],
-                          received_at=now(), msg_time=msg.get("msg_time") or None,
-                          matched_entry_id=entry["id"],
-                          matched_rule="cooldown", run_id=None, source_text=msg["text"])
+                self._mark_msg(msg, entry["id"], "cooldown")
                 return {"handled": False, "reason": "cooldown"}
         else:
-            # 非授权群的非@消息：不落地
+            # 非授权群的非@消息：采集已落库（中枢可见），路由标记 no_match
+            self._mark_msg(msg, rule="no_match")
             return {"handled": False, "reason": "no_match"}
 
         codes = [it["code"] for it in audit_parsed["items"]] if audit_parsed else []
@@ -351,11 +382,7 @@ class Pipeline:
                           f"{msg['group']}:{(parsed or {}).get('app') or ''}:"
                           f"{correlate.family_key(msg['text']) or 'misc'}")
                 if self.cooldowns.hit(cd_key):
-                    db.insert("messages", ignore=True, msg_id=msg["msg_id"],
-                              group_name=msg["group"], sender=msg["sender"],
-                              received_at=now(), msg_time=msg.get("msg_time") or None,
-                              matched_entry_id=entry["id"],
-                              matched_rule="cooldown", run_id=None, source_text=msg["text"])
+                    self._mark_msg(msg, entry["id"], "cooldown")
                     return {"handled": False, "reason": "cooldown"}
                 b = {"items": []}
                 self._batches[bkey] = b
@@ -406,20 +433,11 @@ class Pipeline:
                   source=msg["group"], status="running", engine=None, engine_version=None,
                   started_at=now(), finished_at=None, report_path=None, error_msg=None,
                   source_text=text, alert_oid=matcher.alert_oid_of(text))
-        conv_id = next((g.get("id") for g in self.cfg.groups
-                        if g.get("name") == msg["group"]), "") or ""
         for it in items:
-            m = it["msg"]
-            # 私聊消息带 conv 字段；群消息按 groups 配置反查（保持既有行为）
-            conv_type = m.get("conv_type") or "group"
-            it_conv_id = (m.get("conv_id") if conv_type == "private" else conv_id) or ""
-            db.insert("messages", ignore=True, msg_id=m["msg_id"], group_name=m["group"],
-                      sender=m["sender"], received_at=it["arrived_at"],
-                      msg_time=m.get("msg_time") or None,
-                      matched_entry_id=it["entry"]["id"], matched_rule=it["rule_hit"],
-                      run_id=run_id, source_text=m["text"], parsed_json=it["audit_json"],
-                      conversation_type=conv_type, conversation_id=it_conv_id,
-                      reply_target=m.get("reply_target") or m["group"])
+            # 采集已落库的行只回写路由/分析结果（received_at 保留真实到达时刻）；
+            # 直调 process 的合成消息由 _mark_msg 兜底补插（带会话字段）
+            self._mark_msg(it["msg"], it["entry"]["id"], it["rule_hit"], run_id,
+                           it["audit_json"])
 
         corr = correlate.build_context(db, text, codes, run_id=run_id)
         if corr:
@@ -837,16 +855,8 @@ class Pipeline:
         """私聊消息路由：工作咨询生成分析与回复草稿（默认不自动回复）；无关聊天仅记录。"""
         db = self.db
         text = msg.get("text") or ""
-        sender = msg.get("sender") or "私聊联系人"
-        conv_id = msg.get("conv_id") or ""
-        reply_target = msg.get("reply_target") or ""
         if not any(k in text for k in self.PRIVATE_WORK_KW):
-            db.insert("messages", ignore=True, msg_id=msg["msg_id"], group_name=msg["group"],
-                      sender=sender, received_at=now(), msg_time=msg.get("msg_time") or None,
-                      matched_entry_id="private-direct", matched_rule="private_irrelevant",
-                      run_id=None, source_text=text,
-                      conversation_type="private", conversation_id=conv_id,
-                      reply_target=reply_target)
+            self._mark_msg(msg, "private-direct", "private_irrelevant")
             db.audit("dingtalk", "private_irrelevant", msg["group"], text[:80], None)
             return {"handled": False, "reason": "private_irrelevant"}
         # 消息与 run 统一由 _analyze_items 落库（带私聊会话字段），
