@@ -67,7 +67,7 @@ async def main():
         db.insert("messages", ignore=True, msg_id=mid, group_name=group,
                   sender=sender, received_at=now(), matched_entry_id="e",
                   matched_rule="kw:验价失败", run_id=run_id, source_text=text,
-                  conversation_type=conv, msg_time="2026-12-21 10:00:00")
+                  conversation_type=conv, msg_time=now())
 
     run("v31-r-shared")          # 聚合批：m1+m2 共享
     run("v31-r-solo")            # m3 独立

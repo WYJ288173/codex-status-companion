@@ -199,7 +199,8 @@ async def main():
 
     # m2 报警群已确认闭环；m3 执行待授权；m4 失败可重试；m5 需人工介入；m6 跳过忽略
     seed_run("run-v24-2", "success", "dingtalk_alert", "reports/2026-12-20/run-v24-2.md")
-    seed_msg("v24-m2", "底座测试群", "[2026-12-20 17:00]app-验价_报警 内容", "kw:验价失败",
+    seed_msg("v24-m2", "底座测试群", f"[{now()[:16].replace('T', ' ')}]app-验价_报警 内容",
+             "kw:验价失败",
              run_id="run-v24-2", intent={"type": "execute", "confidence": 0.9,
                                          "ask": "判定该报警", "entities": {}})
     db.insert("alerts", alert_id="al-v24-2", run_id="run-v24-2", source_group="底座测试群",
