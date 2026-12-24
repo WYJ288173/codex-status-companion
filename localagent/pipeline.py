@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import re
 
 from . import authlist, correlate, engine, reports
 from . import intent as intentmod
@@ -120,9 +121,11 @@ class Pipeline:
             trigger, source = "dingtalk_alert", "monitor_alert"
             if audit_parsed:
                 source = "audit_broadcast"
-                # 审计播报仅当规则 owner/@人是本人才分析，他人 owner 的播报不采集
+                # 审计播报按 item 级 owner 判定归属：本人至少是其中一条规则的 owner 才分析；
+                # 「华扬」仅出现在责任人/接手人字段时消息级子串会误放，不再作为放行依据
                 owner_name = self.cfg.dingtalk.get("owner_name", "华扬")
-                if owner_name not in msg["text"]:
+                if not msg.get("at_me") and not any(
+                        owner_name in (it.get("owner") or "") for it in audit_parsed["items"]):
                     db.insert("messages", ignore=True, msg_id=msg["msg_id"],
                               group_name=msg["group"], sender=msg["sender"],
                               received_at=now(), msg_time=msg.get("msg_time") or None,
@@ -130,6 +133,23 @@ class Pipeline:
                               matched_rule="broadcast_not_my_owner", run_id=None,
                               source_text=msg["text"])
                     return {"handled": False, "reason": "broadcast_owner_not_me"}
+            elif not msg.get("at_me"):
+                # 非 @我 的单条告警卡片/核对状态变更通知按归属过滤：卡片看「规则owner」
+                # 字段、状态变更看变更人，归属他人只记录注记不分析；无归属标记的报警
+                # （Sunfire 等其他格式）不适用本过滤
+                owner_name = self.cfg.dingtalk.get("owner_name", "华扬")
+                _mo = re.search(r"\*\*规则owner:\*\*\s*@?\s*(\S+)", msg["text"])
+                _ma = re.search(r"变更内容:\s*(\S+?)\(\d+\)于", msg["text"])
+                if (_mo or _ma) and not (
+                        (_mo and owner_name in _mo.group(1))
+                        or (_ma and _ma.group(1) == owner_name)):
+                    db.insert("messages", ignore=True, msg_id=msg["msg_id"],
+                              group_name=msg["group"], sender=msg["sender"],
+                              received_at=now(), msg_time=msg.get("msg_time") or None,
+                              matched_entry_id=entry["id"],
+                              matched_rule="alarm_not_my_owner", run_id=None,
+                              source_text=msg["text"])
+                    return {"handled": False, "reason": "alarm_owner_not_me"}
             # 新鲜度守卫：dws 会延迟回填数小时~数天前的老消息，
             # 预警时间超过 2 小时的老消息只记录不分析，避免老报警反复占据页面
             _at = correlate.alert_time_of(msg["text"])

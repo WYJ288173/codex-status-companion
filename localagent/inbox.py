@@ -14,7 +14,8 @@ from .dingtalk import CST, private_bot_senders
 
 # 采集/路由阶段被跳过的消息（run_id 为空）：冷却/过期/重复/非本人/无关闲聊
 SKIP_RULES = ("cooldown", "stale_backfill", "stale_delivery", "duplicate_alert",
-              "broadcast_not_my_owner", "unrecognized", "private_irrelevant")
+              "broadcast_not_my_owner", "alarm_not_my_owner", "unrecognized",
+              "private_irrelevant")
 
 
 def eff_time_of(msg):

@@ -243,5 +243,80 @@ check("reanalyze 新 run 落业务id身份",
 check("reanalyze 完成后旧报警行退出待处理",
       db.one("SELECT status FROM alerts WHERE run_id=?", rid1)["status"] == "reanalyzed")
 
+# ---------- 11. V39 审计群归属过滤：卡片owner / 状态变更人 / 播报item级owner ----------
+audit_entry = {"id": "read-ga", "app": "dingtalk", "scope": "read", "enabled": True,
+               "feature": "读取审计群消息", "constraints": {"groups": ["ga"]},
+               "alertRules": [{"type": "keyword", "keywords": ["【BCP】"]}]}
+ws3 = tempfile.mkdtemp()
+db3 = DB(os.path.join(ws3, "v39.sqlite"))
+
+
+class V39Cfg:
+    workspace = ws3
+    agent = {}
+    notify = {"aggregate_minutes": 0, "cooldown_seconds": 0}
+    dingtalk = {"reply_enabled": True, "listen_all": True}
+    auth_entries = [audit_entry]
+    groups = []
+    solutions = []
+    mock = True
+
+
+p39 = Pipeline(V39Cfg(), db3, Notifier(V39Cfg(), db3), FakeDing())
+_now = lambda i: (_base + timedelta(minutes=i)).strftime("%Y-%m-%d %H:%M:%S")
+
+CARD = ("###  【BCP】【交通】TRP和ATR改签单状态&金额不一致审计(TRP_ATR_MODIFY_STATUS_ADUIT)\n\n"
+        "{ts} [BCP业务监控]业务规则:TRP和ATR改签单状态&金额不一致审计, "
+        "最近 **5** 分钟内共发生了 **2** 次数据校验失败;"
+        "[查看错误数据详情](http://bcp.alibaba-inc.com/rules/errorlist?processStatus=0)\n\n"
+        "**来源系统:** BCP\n\n**告警等级:** 中\n\n**错误数量:** 2[查看告警详情]"
+        "(https://checkfree.alibaba-inc.com/unitecheck/warningdetail?type=2&id=97111531)\n\n"
+        "**规则owner:** @{owner} \n\n**责任人:** @逍潞")
+r_card_other = asyncio.run(p39.process({"msg_id": "card-other", "group": "ga", "sender": "bcp",
+                                        "text": CARD.format(ts=_now(0), owner="陌华"), "at_me": False}))
+check("他人owner卡片只记录不分析", r_card_other.get("reason") == "alarm_owner_not_me",
+      str(r_card_other))
+_row = db3.one("SELECT matched_rule, run_id FROM messages WHERE msg_id='card-other'")
+check("他人owner卡片落库归属注记且无run",
+      _row["matched_rule"] == "alarm_not_my_owner" and _row["run_id"] is None, str(_row))
+r_card_mine = asyncio.run(p39.process({"msg_id": "card-mine", "group": "ga", "sender": "bcp",
+                                        "text": CARD.format(ts=_now(1), owner="华扬"), "at_me": False}))
+check("本人owner卡片正常分析", r_card_mine.get("run_id") is not None, str(r_card_mine))
+r_card_at = asyncio.run(p39.process({"msg_id": "card-at", "group": "ga", "sender": "bcp",
+                                      "text": CARD.format(ts=_now(2), owner="陌华") + " @华扬看下",
+                                      "at_me": True}))
+check("@我消息不受归属过滤", r_card_at.get("run_id") is not None, str(r_card_at))
+
+STATE = ("### 核对告警状态变更通知 \n\n告警核对: \n【BCP】\n"
+         "[【交通】国内改签费用数据有效性审计](http://bcp.alibaba-inc.com/rules/errorlist?"
+         "ruleCode=FLIGGY_ATFLIGHT_CHANGE_FEE_ADUIT)\n\n"
+         "变更内容: {actor}于{ts}已接手[查看详情]"
+         "(https://checkfree.alibaba-inc.com/unitecheck/warningdetail?type=2&id=97048687)\n\n"
+         "告警状态: 已接手")
+r_state_other = asyncio.run(p39.process({"msg_id": "state-other", "group": "ga", "sender": "checkfree",
+                                         "text": STATE.format(actor="逍潞(374358)", ts=_now(3)),
+                                         "at_me": False}))
+check("他人接手的状态变更通知只记录不分析",
+      r_state_other.get("reason") == "alarm_owner_not_me", str(r_state_other))
+r_state_mine = asyncio.run(p39.process({"msg_id": "state-mine", "group": "ga", "sender": "checkfree",
+                                        "text": STATE.format(actor="华扬(123456)", ts=_now(4)),
+                                        "at_me": False}))
+check("本人接手的状态变更通知正常分析", r_state_mine.get("run_id") is not None, str(r_state_mine))
+
+RESP = ("### 改签履约-审计汇总-告警定时播报{d}\n\n今日未完结:2个\n\n"
+        "**1.【BCP】【交通】[国内改签费用审计(FLIGGY_X)](http://bcp.alibaba-inc.com/a)**\n\n"
+        "**告警时间:** {t1}\n\n**规则owner:** @筱剑\n\n**责任人:** @华扬\n\n"
+        "**2.【BCP】【交通】[生单同退改规则审计(FLIGGY_Y)](http://bcp.alibaba-inc.com/b)**\n\n"
+        "**告警时间:** {t2}\n\n**规则owner:** @{o2}")
+r_resp_foreign = asyncio.run(p39.process({"msg_id": "resp-foreign", "group": "ga", "sender": "bcp",
+                                          "text": RESP.format(d=_now(5), t1=_now(5), t2=_now(5),
+                                                              o2="陌华"), "at_me": False}))
+check("责任人含本人但无本人owner规则的播报不分析（item级收紧）",
+      r_resp_foreign.get("reason") == "broadcast_owner_not_me", str(r_resp_foreign))
+r_resp_mine = asyncio.run(p39.process({"msg_id": "resp-mine", "group": "ga", "sender": "bcp",
+                                        "text": RESP.format(d=_now(6), t1=_now(6), t2=_now(6),
+                                                            o2="华扬"), "at_me": False}))
+check("含本人owner规则的播报正常分析", r_resp_mine.get("run_id") is not None, str(r_resp_mine))
+
 print(f"\nOK {sum(1 for _, ok in PASS if ok)}/{len(PASS)} 项全部通过")
 sys.exit(0)
