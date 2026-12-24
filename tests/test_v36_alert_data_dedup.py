@@ -268,45 +268,52 @@ _now = lambda i: (_base + timedelta(minutes=i)).strftime("%Y-%m-%d %H:%M:%S")
 CARD = ("###  【BCP】【交通】TRP和ATR改签单状态&金额不一致审计(TRP_ATR_MODIFY_STATUS_ADUIT)\n\n"
         "{ts} [BCP业务监控]业务规则:TRP和ATR改签单状态&金额不一致审计, "
         "最近 **5** 分钟内共发生了 **2** 次数据校验失败;"
-        "[查看错误数据详情](http://bcp.alibaba-inc.com/rules/errorlist?processStatus=0)\n\n"
+        "[查看错误数据详情](http://bcp.alibaba-inc.com/rules/errorlist?processStatus=0&ruleCode={rc})\n\n"
         "**来源系统:** BCP\n\n**告警等级:** 中\n\n**错误数量:** 2[查看告警详情]"
         "(https://checkfree.alibaba-inc.com/unitecheck/warningdetail?type=2&id=97111531)\n\n"
         "**规则owner:** @{owner} \n\n**责任人:** @逍潞")
 r_card_other = asyncio.run(p39.process({"msg_id": "card-other", "group": "ga", "sender": "bcp",
-                                        "text": CARD.format(ts=_now(0), owner="陌华"), "at_me": False}))
+                                        "text": CARD.format(ts=_now(0), owner="陌华", rc="R39_A"),
+                                        "at_me": False}))
 check("他人owner卡片只记录不分析", r_card_other.get("reason") == "alarm_owner_not_me",
       str(r_card_other))
 _row = db3.one("SELECT matched_rule, run_id FROM messages WHERE msg_id='card-other'")
 check("他人owner卡片落库归属注记且无run",
       _row["matched_rule"] == "alarm_not_my_owner" and _row["run_id"] is None, str(_row))
 r_card_mine = asyncio.run(p39.process({"msg_id": "card-mine", "group": "ga", "sender": "bcp",
-                                        "text": CARD.format(ts=_now(1), owner="华扬"), "at_me": False}))
+                                        "text": CARD.format(ts=_now(1), owner="华扬", rc="R39_A"),
+                                        "at_me": False}))
 check("本人owner卡片正常分析", r_card_mine.get("run_id") is not None, str(r_card_mine))
 r_card_at = asyncio.run(p39.process({"msg_id": "card-at", "group": "ga", "sender": "bcp",
-                                      "text": CARD.format(ts=_now(2), owner="陌华") + " @华扬看下",
+                                      "text": CARD.format(ts=_now(2), owner="陌华", rc="R39_A")
+                                      + " @华扬看下",
                                       "at_me": True}))
 check("@我消息不受归属过滤", r_card_at.get("run_id") is not None, str(r_card_at))
 
 STATE = ("### 核对告警状态变更通知 \n\n告警核对: \n【BCP】\n"
          "[【交通】国内改签费用数据有效性审计](http://bcp.alibaba-inc.com/rules/errorlist?"
-         "ruleCode=FLIGGY_ATFLIGHT_CHANGE_FEE_ADUIT)\n\n"
+         "ruleCode={rc})\n\n"
          "变更内容: {actor}于{ts}已接手[查看详情]"
          "(https://checkfree.alibaba-inc.com/unitecheck/warningdetail?type=2&id=97048687)\n\n"
          "告警状态: 已接手")
 r_state_other = asyncio.run(p39.process({"msg_id": "state-other", "group": "ga", "sender": "checkfree",
-                                         "text": STATE.format(actor="逍潞(374358)", ts=_now(3)),
+                                         "text": STATE.format(actor="逍潞(374358)", ts=_now(3),
+                                                              rc="FLIGGY_ATFLIGHT_CHANGE_FEE_ADUIT"),
                                          "at_me": False}))
 check("他人接手的状态变更通知只记录不分析",
       r_state_other.get("reason") == "alarm_owner_not_me", str(r_state_other))
 r_state_mine = asyncio.run(p39.process({"msg_id": "state-mine", "group": "ga", "sender": "checkfree",
-                                        "text": STATE.format(actor="华扬(123456)", ts=_now(4)),
+                                        "text": STATE.format(actor="华扬(123456)", ts=_now(4),
+                                                             rc="FLIGGY_ATFLIGHT_CHANGE_FEE_ADUIT"),
                                         "at_me": False}))
 check("本人接手的状态变更通知正常分析", r_state_mine.get("run_id") is not None, str(r_state_mine))
 
 RESP = ("### 改签履约-审计汇总-告警定时播报{d}\n\n今日未完结:2个\n\n"
-        "**1.【BCP】【交通】[国内改签费用审计(FLIGGY_X)](http://bcp.alibaba-inc.com/a)**\n\n"
+        "**1.【BCP】【交通】[国内改签费用审计(FLIGGY_X)]"
+        "(http://bcp.alibaba-inc.com/rules/errorlist?processStatus=0&ruleCode=FLIGGY_X)**\n\n"
         "**告警时间:** {t1}\n\n**规则owner:** @筱剑\n\n**责任人:** @华扬\n\n"
-        "**2.【BCP】【交通】[生单同退改规则审计(FLIGGY_Y)](http://bcp.alibaba-inc.com/b)**\n\n"
+        "**2.【BCP】【交通】[生单同退改规则审计(FLIGGY_Y)]"
+        "(http://bcp.alibaba-inc.com/rules/errorlist?processStatus=0&ruleCode=FLIGGY_Y)**\n\n"
         "**告警时间:** {t2}\n\n**规则owner:** @{o2}")
 r_resp_foreign = asyncio.run(p39.process({"msg_id": "resp-foreign", "group": "ga", "sender": "bcp",
                                           "text": RESP.format(d=_now(5), t1=_now(5), t2=_now(5),
@@ -317,6 +324,62 @@ r_resp_mine = asyncio.run(p39.process({"msg_id": "resp-mine", "group": "ga", "se
                                         "text": RESP.format(d=_now(6), t1=_now(6), t2=_now(6),
                                                             o2="华扬"), "at_me": False}))
 check("含本人owner规则的播报正常分析", r_resp_mine.get("run_id") is not None, str(r_resp_mine))
+
+# ---------- 12. V39 他人接手清理：既往同规则采集随接手一并移除 ----------
+r_card_b = asyncio.run(p39.process({"msg_id": "card-mine-b", "group": "ga", "sender": "bcp",
+                                    "text": CARD.format(ts=_now(7), owner="华扬", rc="R39_B"),
+                                    "at_me": False}))
+check("R39_B 本人卡片正常分析（清理前基线）", r_card_b.get("run_id") is not None, str(r_card_b))
+run_b = r_card_b["run_id"]
+rep_b = db3.one("SELECT report_path FROM runs WHERE run_id=?", run_b)["report_path"]
+
+r_take_b = asyncio.run(p39.process({"msg_id": "state-take-b", "group": "ga", "sender": "checkfree",
+                                    "text": STATE.format(actor="陌华(300762)", ts=_now(8),
+                                                         rc="R39_B"), "at_me": False}))
+check("他人接手通知本身只记录不分析", r_take_b.get("reason") == "alarm_owner_not_me",
+      str(r_take_b))
+check("他人接手清理同规则既往 run 与消息",
+      db3.one("SELECT 1 FROM runs WHERE run_id=?", run_b) is None
+      and db3.one("SELECT 1 FROM messages WHERE msg_id='card-mine-b'") is None)
+check("接手清理删除报告文件",
+      not os.path.exists(os.path.join(ws3, rep_b)))
+check("接手清理留审计（taken_over_cleanup）",
+      db3.one("SELECT 1 FROM audit_logs WHERE action='taken_over_cleanup'") is not None)
+check("接手通知本身保留归属注记",
+      db3.one("SELECT matched_rule FROM messages WHERE msg_id='state-take-b'")["matched_rule"]
+      == "alarm_not_my_owner")
+
+r_take_a = asyncio.run(p39.process({"msg_id": "state-take-a", "group": "ga", "sender": "checkfree",
+                                    "text": STATE.format(actor="逍潞(374358)", ts=_now(9),
+                                                         rc="R39_A"), "at_me": False}))
+check("接手清理同步移除该规则既往注记记录",
+      db3.one("SELECT 1 FROM messages WHERE msg_id='card-other'") is None
+      and db3.one("SELECT 1 FROM messages WHERE msg_id='card-mine'") is None
+      and db3.one("SELECT 1 FROM messages WHERE msg_id='card-at'") is None)
+
+r_take_x = asyncio.run(p39.process({"msg_id": "state-take-x", "group": "ga", "sender": "checkfree",
+                                    "text": STATE.format(actor="陌华(300762)", ts=_now(10),
+                                                         rc="FLIGGY_X"), "at_me": False}))
+check("播报含本人 item 分析不被他人接手整体清理",
+      db3.one("SELECT 1 FROM runs WHERE run_id=?", r_resp_mine["run_id"]) is not None,
+      str(r_resp_mine))
+
+r_card_c = asyncio.run(p39.process({"msg_id": "card-mine-c", "group": "ga", "sender": "bcp",
+                                    "text": CARD.format(ts=_now(11), owner="华扬", rc="R39_C"),
+                                    "at_me": False}))
+check("R39_C 本人卡片正常分析（混批守卫基线）", r_card_c.get("run_id") is not None,
+      str(r_card_c))
+db3.insert("messages", ignore=True, msg_id="card-c-extra", group_name="ga", sender="bcp",
+           received_at="2026-12-24T12:00:00+08:00", matched_entry_id="read-ga",
+           matched_rule="kw:x", run_id=r_card_c["run_id"],
+           source_text="同 run 的其他规则消息，不带 ruleCode")
+r_take_c = asyncio.run(p39.process({"msg_id": "state-take-c", "group": "ga", "sender": "checkfree",
+                                    "text": STATE.format(actor="陌华(300762)", ts=_now(12),
+                                                         rc="R39_C"), "at_me": False}))
+check("run 内混入他规则消息时跳过清理（防误删）",
+      db3.one("SELECT 1 FROM runs WHERE run_id=?", r_card_c["run_id"]) is not None
+      and db3.one("SELECT 1 FROM messages WHERE msg_id='card-c-extra'") is not None,
+      str(r_take_c))
 
 print(f"\nOK {sum(1 for _, ok in PASS if ok)}/{len(PASS)} 项全部通过")
 sys.exit(0)

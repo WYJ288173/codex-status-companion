@@ -64,6 +64,59 @@ class Pipeline:
         fam = correlate.family_key(text)
         return f"{group}::{fam}" if fam else f"{group}::misc"
 
+    def _clean_taken_over(self, rule_code, actor):
+        """他人接手审计告警后，清理该规则既往已采集的消息及其 run/报告（含只记录
+        未分析的注记行）。播报是多规则聚合（内含本人 item 的分析）不整体清理；
+        run 内混有非该规则消息时跳过该 run，避免误删同批其他规则的分析。"""
+        db = self.db
+        rows = [dict(r) for r in db.q(
+            "SELECT msg_id, run_id, source_text FROM messages WHERE source_text LIKE ?",
+            f"%ruleCode={rule_code}%")]
+        hits = [r for r in rows
+                if rule_code in re.findall(r"ruleCode=([A-Za-z0-9_]+)",
+                                           r["source_text"] or "")
+                and "告警定时播报" not in (r["source_text"] or "")[:60]]
+        if not hits:
+            return {"runs": [], "messages": 0, "files": 0}
+        run_msgs, loose = {}, []
+        for r in hits:
+            if r["run_id"]:
+                run_msgs.setdefault(r["run_id"], []).append(r["msg_id"])
+            else:
+                loose.append(r["msg_id"])
+        del_runs, del_msgs = [], list(loose)
+        for rid, mids in run_msgs.items():
+            rmsgs = [dict(x) for x in db.q(
+                "SELECT msg_id FROM messages WHERE run_id=?", rid)]
+            if all(x["msg_id"] in mids for x in rmsgs):
+                del_runs.append(rid)
+                del_msgs.extend(x["msg_id"] for x in rmsgs)
+        files = []
+        for rid in del_runs:
+            for rp in db.q("SELECT report_path FROM runs WHERE run_id=? "
+                           "AND report_path IS NOT NULL", rid):
+                for cand in (rp["report_path"], rp["report_path"][:-3] + ".json"):
+                    f = os.path.join(self.cfg.workspace, cand)
+                    if os.path.exists(f):
+                        files.append(f)
+        if del_runs:
+            ph = ",".join("?" * len(del_runs))
+            for tbl in ("messages", "alerts", "auth_exec", "reports_meta",
+                        "audit_logs", "runs"):
+                db.exec(f"DELETE FROM {tbl} WHERE run_id IN ({ph})", *del_runs)
+        if loose:
+            ph = ",".join("?" * len(loose))
+            db.exec(f"DELETE FROM messages WHERE msg_id IN ({ph})", *loose)
+        for f in files:
+            os.remove(f)
+        if del_runs or loose:
+            db.audit("task", "taken_over_cleanup", rule_code,
+                     json.dumps({"actor": actor, "runs": del_runs,
+                                 "messages": len(del_msgs), "files": len(files)},
+                                ensure_ascii=False))
+        return {"runs": del_runs, "messages": len(del_msgs), "files": len(files)}
+
+
     async def _schedule_flush(self, batch_key, agg_min):
         """聚合窗口到期后触发批分析；有 worker 时经队列串行，避免并发跑引擎。"""
         if self.queue is None:
@@ -143,6 +196,12 @@ class Pipeline:
                 if (_mo or _ma) and not (
                         (_mo and owner_name in _mo.group(1))
                         or (_ma and _ma.group(1) == owner_name)):
+                    if _ma and _ma.group(1) != owner_name and "已接手" in msg["text"]:
+                        # 他人接手同规则审计告警：该规则既往已采集的消息/run/报告一并清理
+                        # （用户要求：即使之前被采集了，发现被其他人接手后也清理掉）
+                        _rc = re.search(r"ruleCode=([A-Za-z0-9_]+)", msg["text"])
+                        if _rc:
+                            self._clean_taken_over(_rc.group(1), _ma.group(1))
                     db.insert("messages", ignore=True, msg_id=msg["msg_id"],
                               group_name=msg["group"], sender=msg["sender"],
                               received_at=now(), msg_time=msg.get("msg_time") or None,

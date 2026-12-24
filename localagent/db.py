@@ -56,7 +56,7 @@ AUDIT_ACTIONS = frozenset({
     "alert_ignored", "alert_dedup_ignored", "replies_ignored_all", "feedback",
     "cleanup_expired", "cleanup_private", "archive_old", "purge_year", "enforce_quota",
     "stale_runs_marked_failed", "batch_escalated", "request_purged_dangling",
-    "alert_merged",
+    "alert_merged", "taken_over_cleanup",
     "tool_added", "tool_edited", "tool_saved", "tool_deleted",
     "reanalyze", "rerun_submitted", "manual_trigger_solution",
     "create_requested", "created", "create_failed", "engine_unavailable",
