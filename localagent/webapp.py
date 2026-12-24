@@ -1675,9 +1675,14 @@ pvtSelUI();
             border = ("border:1px solid #f87171;border-left:4px solid #f87171"
                       if it["state"] == "needs_human" else
                       "border:1px solid #22303a;border-left:4px solid #22303a")
-            rule_note = (f"<span style='color:#9fb3c0;font-size:11px'>"
-                         f"（{rdr.esc(m['matched_rule'] or '')}）</span>"
-                         if not m["run_id"] else "")
+            rule_note = ""
+            if not m["run_id"] and m.get("matched_rule"):
+                rr = ib.skip_reason(m["matched_rule"])
+                rule_note = (f"<span style='color:#9fb3c0;font-size:11px' "
+                             f"title='注记规则: {rdr.esc(m['matched_rule'])}'>"
+                             f"（{rdr.esc(rr)}）</span>")
+            why_attr = ("class='err'" if it["state"] in ("needs_human", "failed_retry")
+                        else "style='color:#9fb3c0'")
             cards += (
                 f"<div style='{border};border-radius:8px;padding:10px;margin-bottom:8px;"
                 f"background:#161d21'>"
@@ -1694,7 +1699,7 @@ pvtSelUI();
                 f"{rdr.esc((it['eff'] or '')[5:16])}</span>"
                 f"{rule_note}<span style='flex:1'></span>{rep_link} {retry_btns} {act_link} {detail_link}</div>"
                 f"<div style='margin-top:6px;font-size:13px;color:#9fb3c0'>{preview}</div>"
-                + (f"<div style='margin-top:2px;font-size:11px' class='err'>"
+                + (f"<div style='margin-top:2px;font-size:11px' {why_attr}>"
                    f"原因：{rdr.esc(it['why'])}</div>" if it["why"] else "")
                 + (f"<div style='margin-top:4px;font-size:11px'>{ent_html}</div>"
                    if ent_html else "")

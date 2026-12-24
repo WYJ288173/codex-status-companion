@@ -20,6 +20,29 @@ SKIP_RULES = ("cooldown", "stale_backfill", "stale_delivery", "duplicate_alert",
               "private_irrelevant", "tasks_paused", "non_at_me_silent",
               "no_match", "not_configured", "no_read_entry")
 
+# 跳过理由（用户可见文案）：已忽略必须能回答「为什么忽略」。
+# 与 SKIP_RULES 一一对应（test_v39 校验全集相等），新增跳过规则时必须补理由。
+SKIP_REASONS = {
+    "cooldown": "冷却窗口内的重复报警（同报警数据短窗内已触发过）",
+    "stale_backfill": "预警时间超2小时的老消息回填，只记录不分析",
+    "stale_delivery": "迟到投递：预警时间距采集已超60分钟",
+    "duplicate_alert": "重复报警：同一报警数据已有分析，已归并既有分析",
+    "broadcast_not_my_owner": "审计播报归属他人（本人非其中任一规则的 owner）",
+    "alarm_not_my_owner": "报警归属他人（规则 owner/状态变更人非本人）",
+    "unrecognized": "@我请求无法识别（非报警/订单/traceId/问题描述）",
+    "private_irrelevant": "私聊无关闲聊，未命中工作咨询关键词",
+    "tasks_paused": "分析任务处于暂停状态",
+    "non_at_me_silent": "非@我消息且全局监听未开启",
+    "no_match": "未命中任何报警规则，也非@我请求",
+    "not_configured": "所在群未配置@我采集",
+    "no_read_entry": "群配置了@我但读授权缺失（授权被收紧）",
+}
+
+
+def skip_reason(rule):
+    """跳过注记 → 用户可读理由；未知规则回退原始 code。"""
+    return SKIP_REASONS.get(rule or "", rule or "")
+
 
 def eff_time_of(msg):
     """消息主时间（与 /alerts 钉群消息清单同一语义）：正文「预警时间」→
@@ -209,6 +232,15 @@ def collect(db, cfg, source="", itype="", state="", kw="", days=3, limit=2000):
             why = (wr or {}).get("reject_reason") or ""
         elif m_state == "failed_retry" and run is not None:
             why = run.get("error_msg") or ""
+        elif m_state == "ignored":
+            # 已忽略必有理由：带 run 的（手动忽略/草稿废弃）走 why 详情行；
+            # 无 run 的系统跳过由渲染层括号注记展示（skip_reason）
+            if run is not None:
+                mw = _latest(mws.get(rid, []))
+                if mw is not None and mw.get("exec_result") == "rejected":
+                    why = "回复草稿已废弃（用户丢弃）"
+                else:
+                    why = "报警已手动忽略"
         items.append({
             "msg": r, "run": run, "alerts": alert_rows, "state": m_state,
             "state_label": STATE_META[m_state][0], "state_cls": STATE_META[m_state][1],

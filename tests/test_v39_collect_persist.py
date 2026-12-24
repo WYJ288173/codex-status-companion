@@ -17,7 +17,7 @@ from datetime import datetime, timedelta, timezone
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from localagent.db import DB
-from localagent.inbox import derive_state
+from localagent.inbox import SKIP_REASONS, SKIP_RULES, collect, derive_state, skip_reason
 from localagent.notify import Notifier
 from localagent.pipeline import Pipeline
 
@@ -278,5 +278,51 @@ check("rerun 跳过迟到/回填守卫与冷却，产出新 run",
       and _m11["matched_rule"] not in ("stale_delivery", "stale_backfill",
                                        "duplicate_alert", "cooldown"),
       f"{r11} | {_m11 and dict(_m11)}")
+
+# ---------- 11. 已忽略必有理由：注记规则全集 ↔ 理由文案全集 ----------
+check("SKIP_RULES 与 SKIP_REASONS 一一对应（新跳过规则必须补理由）",
+      set(SKIP_RULES) == set(SKIP_REASONS),
+      f"缺理由: {set(SKIP_RULES) - set(SKIP_REASONS)} | 多余: {set(SKIP_REASONS) - set(SKIP_RULES)}")
+check("skip_reason 未知规则回退原始 code",
+      skip_reason("future_rule") == "future_rule" and skip_reason("") == ""
+      and skip_reason("cooldown") == SKIP_REASONS["cooldown"])
+
+# collect 的 why：带 run 的已忽略给理由（手动忽略/草稿废弃），无 run 的由括号注记层展示
+_now2 = datetime.now(TZ8).isoformat(timespec="seconds")
+db.insert("runs", run_id="run-ign-seed", task_id="read-g1", trigger_type="dingtalk_alert",
+          source="g1", status="success", engine=None, engine_version=None,
+          started_at=_now2, finished_at=None, report_path=None, error_msg=None,
+          source_text=None)
+db.insert("messages", msg_id="seed-ign-1", group_name="g1", sender="sunfire",
+          received_at=_now2, matched_entry_id="read-g1", matched_rule="kw",
+          run_id="run-ign-seed", source_text=no_oid_alert_text(_now),
+          conversation_type="group")
+db.insert("alerts", alert_id="al-ign-1", run_id="run-ign-seed", source_group="g1",
+          severity="P2", summary="x", detail="", status="ignored",
+          created_at=_now2, acked_at=None, ignore_until=None, reopen_at=None)
+items, _total = collect(db, Cfg(), state="ignored")
+_ign = next(it for it in items if it["msg"]["msg_id"] == "seed-ign-1")
+check("手动忽略的 why=报警已手动忽略",
+      _ign["why"] == "报警已手动忽略" and _ign["state"] == "ignored", str(_ign["why"]))
+db.insert("runs", run_id="run-rej-seed", task_id="read-g1", trigger_type="dingtalk_alert",
+          source="g1", status="success", engine=None, engine_version=None,
+          started_at=_now2, finished_at=None, report_path=None, error_msg=None,
+          source_text=None)
+db.insert("messages", msg_id="seed-rej-1", group_name="g1", sender="sunfire",
+          received_at=_now2, matched_entry_id="read-g1", matched_rule="kw",
+          run_id="run-rej-seed", source_text=no_oid_alert_text(_now),
+          conversation_type="group")
+db.insert("auth_exec", entry_id="dt-reply", run_id="run-rej-seed",
+          action_type="message_write", matched=1, reject_reason="用户废弃",
+          exec_result="rejected", ts=_now2)
+items, _total = collect(db, Cfg(), state="ignored")
+_rej = next(it for it in items if it["msg"]["msg_id"] == "seed-rej-1")
+check("草稿废弃的 why=回复草稿已废弃",
+      _rej["why"] == "回复草稿已废弃（用户丢弃）" and _rej["state"] == "ignored",
+      str(_rej["why"]))
+items, _total = collect(db, Cfg(), state="ignored")
+_sys = next((it for it in items if it["msg"]["msg_id"] in ("stale-1", "silent-1")), None)
+if _sys is not None:
+    check("系统跳过行 why 留空（理由由括号注记层展示）", _sys["why"] == "", str(_sys["why"]))
 
 print(f"\n{sum(1 for _, ok in PASS if ok)}/{len(PASS)} passed")
