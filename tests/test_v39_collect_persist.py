@@ -221,4 +221,41 @@ check("listen_all 关闭时非@我回写 non_at_me_silent 注记",
       r8["reason"] == "non_at_me_silent" and row8["matched_rule"] == "non_at_me_silent",
       str(dict(row8) if row8 else None))
 
+# ---------- 9. 家族级去重按 run 状态判「已有分析」：失败 run 不挡重析 ----------
+# 事故场景：run 中断被标 failed 后，rerun/重试按原始报警重跑，
+# 旧消息（仍挂着失败 run 的 run_id）不得把重跑判成 duplicate_alert 吞掉
+
+
+def no_oid_alert_text(ts):
+    return (f"{ts.strftime('%Y/%m/%d %H:%M')}\n华扬\nchange-flight-tp\n"
+            "改签底座-offer生单指标\n国内-offer生单成功率\n"
+            "共有1条数据触发[critical]报警，摘要：\n"
+            "* [国内,C-1-1009,选择乘机人已值机不可改,b2c] 成功率\n")
+
+
+_now = datetime.now(TZ8)
+db.insert("runs", run_id="run-failed-seed", task_id="read-g1",
+          trigger_type="dingtalk_alert", source="g1", status="failed",
+          engine=None, engine_version=None,
+          started_at=_now.isoformat(timespec="seconds"), finished_at=None,
+          report_path=None, error_msg="进程重启，执行中断", source_text=None)
+db.insert("messages", msg_id="seed-failed-1", group_name="g1", sender="sunfire",
+          received_at=_now.isoformat(timespec="seconds"),
+          matched_entry_id="read-g1", matched_rule="kw", run_id="run-failed-seed",
+          source_text=no_oid_alert_text(_now - timedelta(minutes=1)))
+r9 = asyncio.run(p.process({"msg_id": "retry-1", "group": "g1", "sender": "sunfire",
+                            "text": no_oid_alert_text(_now - timedelta(minutes=1)),
+                            "at_me": True}))
+check("失败 run 的旧消息不把重跑判成重复报警（照常重新分析）",
+      r9.get("run_id") and r9.get("run_id") != "run-failed-seed"
+      and db.one("SELECT matched_rule FROM messages WHERE msg_id='retry-1'"
+                 )["matched_rule"] != "duplicate_alert", str(r9))
+# 对照：同一报警在成功 run 存在后仍正常去重
+db.exec("UPDATE runs SET status='success' WHERE run_id=?", r9["run_id"])
+r10 = asyncio.run(p.process({"msg_id": "retry-2", "group": "g1", "sender": "sunfire",
+                             "text": no_oid_alert_text(_now - timedelta(minutes=1)),
+                             "at_me": True}))
+check("成功 run 存在后同家族同时刻报警仍去重",
+      r10.get("reason") == "duplicate_alert", str(r10))
+
 print(f"\n{sum(1 for _, ok in PASS if ok)}/{len(PASS)} passed")

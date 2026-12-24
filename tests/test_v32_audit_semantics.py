@@ -113,6 +113,12 @@ def main():
     check("迟到消息行 matched_rule 注记（事实在消息行）",
           m["matched_rule"] == "stale_delivery" and m["run_id"] is None, str(dict(m)))
 
+    # 家族级去重按 run 状态判「已有分析」：种子补 success run 行（V39 后消息
+    # 悬空 run_id 不再参与去重，与 oid 级口径一致）
+    db.insert("runs", run_id="run-v32-dup", task_id="read-g1", trigger_type="dingtalk_alert",
+              source="g1", status="success", engine=None, engine_version=None,
+              started_at=now.isoformat(timespec="seconds"), finished_at=None,
+              report_path=None, error_msg=None, source_text=None)
     db.insert("messages", ignore=True, msg_id="v32-dup0", group_name="g1", sender="sunfire",
               received_at=now.isoformat(timespec="seconds"),
               matched_entry_id="read-g1", matched_rule="kw", run_id="run-v32-dup",

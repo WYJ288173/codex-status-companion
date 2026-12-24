@@ -311,12 +311,18 @@ class Pipeline:
                     return {"handled": False, "reason": "duplicate_alert",
                             "run_id": _r["run_id"], "merged": True}
             # 同报警去重（仅无业务id 的聚合型报警）：同家族+同预警时间已有分析 run 不重析；
-            # 有业务id 的报警走上方报警数据级去重，同时间同家族但不同订单 = 不同报警数据不得误伤
+            # 有业务id 的报警走上方报警数据级去重，同时间同家族但不同订单 = 不同报警数据不得误伤。
+            # 与 oid 级去重同口径：只归并 running/success 的 run——上次分析失败
+            # （failed/engine_unavailable）照常重新分析，否则失败 run 的重跑/重试
+            # 会被自己的旧消息挡住
             if _at and not audit_parsed and not _oid:
                 _fam = correlate.family_key(msg["text"])
                 if _fam:
-                    for _r in db.q("SELECT source_text FROM messages WHERE run_id IS NOT NULL "
-                                   "ORDER BY received_at DESC LIMIT 100"):
+                    for _r in db.q(
+                            "SELECT m.source_text FROM messages m "
+                            "JOIN runs r ON m.run_id = r.run_id "
+                            "WHERE r.status IN ('running','success') "
+                            "ORDER BY m.received_at DESC LIMIT 100"):
                         _st = _r["source_text"] or ""
                         if (correlate.family_key(_st) == _fam
                                 and correlate.alert_time_of(_st) == _at):
