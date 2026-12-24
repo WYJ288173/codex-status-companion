@@ -258,4 +258,25 @@ r10 = asyncio.run(p.process({"msg_id": "retry-2", "group": "g1", "sender": "sunf
 check("成功 run 存在后同家族同时刻报警仍去重",
       r10.get("reason") == "duplicate_alert", str(r10))
 
+# ---------- 10. rerun 显式重跑：跳过时效守卫/冷却/聚合，立即重新分析 ----------
+# 事故场景续：中断 run 标 failed 后重跑，报警时间已超迟到阈值（60min），
+# 采集侧守卫（stale_backfill/stale_delivery/cooldown/聚合窗口）不得拦用户显式动作
+db.insert("runs", run_id="run-rerun-seed", task_id="read-g1",
+          trigger_type="dingtalk_alert", source="g1", status="failed",
+          engine=None, engine_version=None,
+          started_at=_now.isoformat(timespec="seconds"), finished_at=None,
+          report_path=None, error_msg="进程重启，执行中断", source_text=None)
+db.insert("messages", msg_id="seed-rerun-1", group_name="g1", sender="sunfire",
+          received_at=_now.isoformat(timespec="seconds"),
+          matched_entry_id="read-g1", matched_rule="kw", run_id="run-rerun-seed",
+          source_text=no_oid_alert_text(_now - timedelta(minutes=90)))
+r11 = asyncio.run(p.rerun("run-rerun-seed"))
+_m11 = db.one("SELECT matched_rule, run_id FROM messages WHERE msg_id LIKE 'rerun-run-rerun-seed-%'")
+check("rerun 跳过迟到/回填守卫与冷却，产出新 run",
+      r11 and r11.get("run_id") and r11["run_id"] not in ("run-rerun-seed", "run-failed-seed")
+      and _m11 and _m11["run_id"] == r11["run_id"]
+      and _m11["matched_rule"] not in ("stale_delivery", "stale_backfill",
+                                       "duplicate_alert", "cooldown"),
+      f"{r11} | {_m11 and dict(_m11)}")
+
 print(f"\n{sum(1 for _, ok in PASS if ok)}/{len(PASS)} passed")

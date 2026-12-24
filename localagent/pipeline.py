@@ -271,8 +271,9 @@ class Pipeline:
                     return {"handled": False, "reason": "alarm_owner_not_me"}
             # 新鲜度守卫：dws 会延迟回填数小时~数天前的老消息，
             # 预警时间超过 2 小时的老消息只记录不分析，避免老报警反复占据页面
+            # （用户显式重跑除外：原始报警时间必然偏老）
             _at = correlate.alert_time_of(msg["text"])
-            if _at:
+            if _at and not msg.get("rerun"):
                 from datetime import datetime as _dt, timedelta as _td, timezone as _tz
                 _cutoff = (_dt.now(_tz(_td(hours=8))) - _td(hours=2)).strftime("%Y-%m-%d %H:%M")
                 if _at[:16] < _cutoff:
@@ -280,7 +281,8 @@ class Pipeline:
                     return {"handled": False, "reason": "stale_backfill"}
             # 迟到投递降噪：预警时间远早于采集时间（默认60分钟）视为迟到投递，
             # 只记录不分析不回复，避免老报警被当成新报警回复到群里
-            if _at and not audit_parsed:
+            # （用户显式重跑除外）
+            if _at and not audit_parsed and not msg.get("rerun"):
                 from datetime import datetime as _dt, timedelta as _td, timezone as _tz
                 _tz8 = _tz(_td(hours=8))
                 try:
@@ -329,9 +331,12 @@ class Pipeline:
                             self._mark_msg(msg, entry["id"], "duplicate_alert")
                             return {"handled": False, "reason": "duplicate_alert"}
             # 报警数据身份进冷却维度：同订单快速重复报警互相抑制；不同订单互不误伤（各是各的报警数据）
+            # 聚合窗口开启时 cooldown 在开批时判定（见下），窗口内报警进批不丢弃；
+            # 用户显式重跑不受报警风暴抑制
             cd_key = f"{msg['group']}:{(parsed or {}).get('app') or ''}:{_oid or ''}"
-            # 聚合窗口开启时 cooldown 在开批时判定（见下），窗口内报警进批不丢弃
-            if not (self._agg_minutes() > 0 and not audit_parsed) and self.cooldowns.hit(cd_key):
+            if (not msg.get("rerun")
+                    and not (self._agg_minutes() > 0 and not audit_parsed)
+                    and self.cooldowns.hit(cd_key)):
                 self._mark_msg(msg, entry["id"], "cooldown")
                 return {"handled": False, "reason": "cooldown"}
         elif msg["at_me"]:
@@ -353,7 +358,7 @@ class Pipeline:
                 return {"handled": False, "reason": "at_me_unrecognized"}
             rule_hit = "at_me_direct"
             trigger, source = "dingtalk_at_me", "audit_group_at_me"
-            if self.cooldowns.hit(f"{msg['group']}:atme"):
+            if not msg.get("rerun") and self.cooldowns.hit(f"{msg['group']}:atme"):
                 self._mark_msg(msg, entry["id"], "cooldown")
                 return {"handled": False, "reason": "cooldown"}
         else:
@@ -709,8 +714,9 @@ class Pipeline:
                "group": (m0["group_name"] if m0 else run0["source"]) or "",
                "sender": (m0["sender"] if m0 else "rerun") or "rerun",
                "text": text,
-               # 重跑是用户显式动作，不受「非@我静默」门禁约束
-               "at_me": True}
+               # 重跑是用户显式动作，不受「非@我静默」门禁约束；
+               # 原始报警时间必然已过时效守卫阈值，跳过迟到/回填降噪与聚合窗口立即分析
+               "at_me": True, "rerun": True, "no_aggregate": True}
         db.audit("task", "rerun_submitted", msg["group"], f"from {run_id}", run_id)
         return await self.process(msg)
 
