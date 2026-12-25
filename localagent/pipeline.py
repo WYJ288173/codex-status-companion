@@ -2,6 +2,7 @@ import asyncio
 import json
 import os
 import re
+from datetime import datetime
 
 from . import authlist, correlate, engine, reports
 from . import intent as intentmod
@@ -27,6 +28,9 @@ class Pipeline:
         self.cooldowns = Cooldowns(int(cfg.notify.get("cooldown_seconds", 300)))
         self.queue = None
         self._batches = {}
+        # V40 SLA：有界并发引擎分析（信号量懒建，首个分析提交时创建）
+        self._analysis_sem = None
+        self._sem_size = 0
 
     def _agg_minutes(self):
         """同群报警聚合窗口（分钟）；mock 模式默认 0（即时分析），显式配置优先。"""
@@ -44,6 +48,9 @@ class Pipeline:
         if isinstance(msg, dict) and msg.get("__flush__"):
             await self.queue.put(msg)
             return
+        # V40 SLA：到达时刻在入队时定格——聚合窗口从真实采集时刻起算，
+        # worker 被占用导致的排队时间不再延长聚合等待
+        msg.setdefault("arrived_at", now())
         if not (msg.get("text") or "").lstrip("*").strip().startswith("LocalAgent 分析结论"):
             self._persist_arrival(msg)
         await self.queue.put(msg)
@@ -108,16 +115,17 @@ class Pipeline:
                            reply_target=msg.get("reply_target") or msg.get("group") or "")
 
     async def worker_loop(self):
-        """串行消费队列：普通消息走 process，flush 标记触发聚合批分析。"""
+        """串行消费队列保证路由/守卫/去重的判定顺序；分析执行按 defer 提交到
+        有界并发池（V40 SLA：并发 2 路，用户已确认），worker 不再被引擎长分析占住。"""
         if self.queue is None:
             self.queue = asyncio.Queue()
         while True:
             msg = await self.queue.get()
             try:
                 if isinstance(msg, dict) and msg.get("__flush__"):
-                    await self._flush(msg["__flush__"])
+                    await self._flush(msg["__flush__"], defer=True)
                 else:
-                    await self.process(msg)
+                    await self.process(msg, defer=True)
             except Exception as e:
                 self.db.audit("task", "process_error",
                               str((msg or {}).get("group", ""))[:50], str(e)[:200])
@@ -185,26 +193,38 @@ class Pipeline:
         return {"runs": del_runs, "messages": len(del_msgs), "files": len(files)}
 
 
-    async def _schedule_flush(self, batch_key, agg_min):
-        """聚合窗口到期后触发批分析；有 worker 时经队列串行，避免并发跑引擎。"""
+    def _flush_delay_s(self, arrival, agg_min):
+        """聚合窗口剩余秒数：从消息真实到达时刻起算（V40 SLA）。worker 被占用时
+        消息在队列里排队，路由开批已是几分钟后——剩余窗口按到达时刻折算，超窗即 0
+        （开批后立即冲刷），排队时间不再叠加等待。"""
+        try:
+            elapsed = (datetime.fromisoformat(now())
+                       - datetime.fromisoformat(arrival)).total_seconds()
+        except (TypeError, ValueError):
+            elapsed = 0.0
+        return max(0.0, agg_min * 60 - elapsed)
+
+    async def _schedule_flush(self, batch_key, delay_s):
+        """聚合窗口到期后触发批分析；delay_s 为相对当前时刻的剩余秒数。
+        有 worker 时经队列投递 flush 标记（路由仍串行，分析由并发池执行）。"""
         if self.queue is None:
             async def _direct():
-                await asyncio.sleep(agg_min * 60)
+                await asyncio.sleep(delay_s)
                 await self._flush(batch_key)
             asyncio.ensure_future(_direct())
             return
         queue = self.queue
 
         async def _later():
-            await asyncio.sleep(agg_min * 60)
+            await asyncio.sleep(delay_s)
             await queue.put({"__flush__": batch_key})
         asyncio.ensure_future(_later())
 
-    async def _flush(self, batch_key):
+    async def _flush(self, batch_key, defer=False):
         b = self._batches.pop(batch_key, None)
         if not b or not b["items"]:
             return
-        await self._analyze_items(b["items"])
+        await self._analyze_items(b["items"], defer=defer)
 
     def _effective_process_mode(self, group_name):
         """群级 process_mode 覆盖 > agent.yaml dingtalk.process_mode（默认 at_me_only）。"""
@@ -213,10 +233,12 @@ class Pipeline:
                 return g["process_mode"]
         return self.cfg.dingtalk.get("process_mode", "at_me_only")
 
-    async def process(self, msg):
+    async def process(self, msg, defer=False):
         """msg: {msg_id, group, sender, text, at_me}
         路由：先按群 read-all 条目做报警匹配（覆盖 @主班 的 Sunfire 报警），
-        未命中且 at_me 时走 @我 专项分析；否则丢弃。"""
+        未命中且 at_me 时走 @我 专项分析；否则丢弃。
+        defer=True（worker 路径）：路由/落库/开批后即返回，引擎分析提交并发池；
+        defer=False（直调/测试/模拟注入/rerun）：同步等待分析完成。"""
         db = self.db
         if db.get_state("tasks_paused") == "1":
             self._mark_msg(msg, rule="tasks_paused")
@@ -227,7 +249,7 @@ class Pipeline:
             self._mark_msg(msg, rule="non_at_me_silent")
             return {"handled": False, "reason": "non_at_me_silent"}
         if msg.get("conv_type") == "private":
-            return await self._process_private(msg)
+            return await self._process_private(msg, defer=defer)
         # 自回复降噪：LocalAgent 自己回复到群里的结论消息被读回后不得当成新报警分析，
         # 否则会形成自我匹配、污染同类关联池并产生重复结论
         if (msg.get("text") or "").lstrip("*").strip().startswith("LocalAgent 分析结论"):
@@ -373,7 +395,7 @@ class Pipeline:
         item = {"msg": msg, "entry": entry, "rule_hit": rule_hit, "trigger": trigger,
                 "source": source, "parsed": parsed, "audit_parsed": audit_parsed,
                 "audit_json": audit_json, "codes": codes, "matched_sols": matched_sols,
-                "arrived_at": now(),
+                "arrived_at": msg.get("arrived_at") or now(),
                 "pre_intent": ({"type": pre_label, "reason": pre_reason}
                                if pre_label in ("consult", "execute") else None)}
 
@@ -399,9 +421,10 @@ class Pipeline:
                 self._batches[bkey] = b
             b["items"].append(item)
             if len(b["items"]) == 1:
-                await self._schedule_flush(bkey, agg_min)
+                # 窗口从首条消息真实到达时刻折算剩余（V40 SLA）：排队耗时不吃窗口
+                await self._schedule_flush(bkey, self._flush_delay_s(item["arrived_at"], agg_min))
             return {"handled": True, "batched": True, "batch_size": len(b["items"])}
-        return await self._analyze_items([item])
+        return await self._analyze_items([item], defer=defer)
 
     def _store_intent(self, run_id, ai_intent, pre):
         """D3 意图落库（设计 §3.1）：finalize_intent 统一收敛后写入 messages 意图列，
@@ -412,9 +435,88 @@ class Pipeline:
                      itype, ijson, run_id)
         return json.loads(ijson)
 
-    async def _analyze_items(self, items):
+    def _find_playbook(self, text):
+        """按报警签名查已沉淀分析方案（V40 SLA）：同规则（+同错误码）= 同类问题。"""
+        sig = matcher.alert_signature(text)
+        if not sig:
+            return None
+        row = self.db.one("SELECT * FROM analysis_playbooks WHERE signature=?", sig)
+        return dict(row) if row else None
+
+    def _render_playbook(self, pb):
+        """沉淀方案注入引擎上下文：历史根因 + 已验证排查路径 + 复用要求。
+        质量不降级：要求用本次报警的 trace/订单重新取证确认根因复现，
+        发现差异立即放弃沉淀路径回到标准全面分析。"""
+        def _jload(s, default):
+            try:
+                v = json.loads(s or "")
+                return v if isinstance(v, type(default)) else default
+            except Exception:
+                return default
+        ev = _jload(pb.get("evidence"), [])[:10]
+        ans = _jload(pb.get("anomalies"), [])[:5]
+        sk = _jload(pb.get("skills_used"), [])
+        lines = [f"【沉淀分析方案（历史同类报警已验证，第{int(pb['hits'] or 0) + 1}次复用）】",
+                 f"历史根因结论：{pb.get('conclusion') or '-'}"]
+        if ans:
+            lines.append(f"历史异常定级：{'；'.join(str(a) for a in ans if a)}")
+        if ev:
+            lines.append("历史已验证排查路径（优先复用，按序快速核验）：")
+            lines.extend(f"{i}. {e.get('action')} → {e.get('finding')}"
+                         for i, e in enumerate(ev, 1) if isinstance(e, dict))
+        if sk:
+            lines.append(f"历史使用 skill：{'、'.join(str(x) for x in sk if x)}")
+        lines.append(
+            "复用要求：用本次报警的 trace/订单按上述路径重新取证，确认历史根因是否复现——"
+            "证据一致则按历史结论快速出报告（evidence 仍须给本次取证记录）；"
+            "发现差异（错误码/链路/根因不同）时立即放弃沉淀路径，回到标准流程全面分析，"
+            "并在 analysis 中注明与历史根因的差异点。")
+        return "\n".join(lines)
+
+    def _sediment_playbook(self, run_id, text, result, eng, ver):
+        """分析方案沉淀（V40 SLA）：成功且结论确定的问题类分析自动把根因与已验证
+        排查路径沉淀为方案。质量门禁：normal 结论不沉淀；归因待定/含不确定表述
+        的结论不沉淀（不确定根因复用会误导取证）。同签名再沉淀以最新 run 覆盖，
+        hits（复用计数）保留。"""
+        if not result or result.get("normal"):
+            return None
+        concl = (result.get("conclusion") or "").strip()
+        if (not concl or concl.startswith("【归因待定】")
+                or any(m in concl for m in UNCERTAIN_MARKERS)):
+            return None
+        sig = matcher.alert_signature(text)
+        if not sig:
+            return None
+        db = self.db
+        rule_name, _, err_code = sig[len("rule:"):].partition("|err:")
+        ev = json.dumps([{"action": e.get("action"), "finding": e.get("finding")}
+                         for e in (result.get("evidence") or [])
+                         if isinstance(e, dict)][:10], ensure_ascii=False)
+        ans = json.dumps([a.get("summary") for a in (result.get("anomalies") or [])
+                          if isinstance(a, dict)][:5], ensure_ascii=False)
+        sk = json.dumps(result.get("skills_used") or [], ensure_ascii=False)
+        row = db.one("SELECT 1 FROM analysis_playbooks WHERE signature=?", sig)
+        if row:
+            db.exec("UPDATE analysis_playbooks SET rule_name=?, err_code=?, conclusion=?, "
+                    "summary=?, evidence=?, skills_used=?, anomalies=?, source_run_id=?, "
+                    "engine=?, engine_version=?, updated_at=? WHERE signature=?",
+                    rule_name, err_code or None, concl, result.get("summary", ""),
+                    ev, sk, ans, run_id, eng, ver, now(), sig)
+        else:
+            db.insert("analysis_playbooks", signature=sig, rule_name=rule_name,
+                      err_code=err_code or None, conclusion=concl,
+                      summary=result.get("summary", ""), evidence=ev, skills_used=sk,
+                      anomalies=ans, source_run_id=run_id, hits=0,
+                      engine=eng, engine_version=ver,
+                      created_at=now(), updated_at=now(), last_used_at=None)
+        db.audit("task", "playbook_saved", sig, f"{run_id} 根因沉淀：{concl[:80]}", run_id)
+        return sig
+
+    async def _analyze_items(self, items, defer=False):
         """对 1 条或聚合批内多条报警执行一次分析：批内报警合并文本、共用一个 run、
-        只产出一条统一回复。"""
+        只产出一条统一回复。路由/落库/上下文组装在本段同步完成（守卫与去重判定
+        保持串行有序）；引擎分析与回复由 _execute_analysis 执行——worker 路径
+        defer=True 提交有界并发池立即返回，直调路径同步等待。"""
         db = self.db
         first = items[0]
         msg = first["msg"]
@@ -462,6 +564,64 @@ class Pipeline:
         sol_ctx = solmod.render_solution_context(matched_sols, self.cfg.workspace)
         if sol_ctx:
             ctx_text = sol_ctx + "\n\n" + ctx_text
+        # 沉淀分析方案命中（V40 SLA）：同类报警优先复用历史已验证排查路径快速核验
+        pb = self._find_playbook(text)
+        pb_meta = None
+        if pb:
+            self.db.exec("UPDATE analysis_playbooks SET hits=hits+1, last_used_at=? "
+                         "WHERE signature=?", now(), pb["signature"])
+            pb_meta = {"signature": pb["signature"], "hits": int(pb["hits"] or 0) + 1,
+                       "source_run": pb["source_run_id"]}
+            self.db.audit("task", "playbook_reused", pb["signature"],
+                          f"第{pb_meta['hits']}次复用（源 run {pb['source_run_id']}）", run_id)
+            ctx_text = self._render_playbook(pb) + "\n\n" + ctx_text
+
+        actx = {"run_id": run_id, "items": items, "msg": msg, "group": msg["group"],
+                "trigger": trigger, "source": source, "parsed": parsed,
+                "audit_parsed": audit_parsed, "codes": codes,
+                "matched_sols": matched_sols, "batched": batched,
+                "identities": identities, "text": text, "ctx_text": ctx_text,
+                "corr": corr, "pre": pre, "pb": pb_meta}
+        if defer:
+            asyncio.ensure_future(self._execute_analysis(actx))
+            return {"handled": True, "run_id": run_id, "deferred": True, "normal": None}
+        return await self._execute_analysis(actx)
+
+    def _analysis_gate(self):
+        """引擎并发闸（V40 SLA，默认 2 路可配 notify.max_concurrent_analyses）。"""
+        want = max(1, int(self.cfg.notify.get("max_concurrent_analyses", 2)))
+        if self._analysis_sem is None or self._sem_size != want:
+            self._analysis_sem = asyncio.Semaphore(want)
+            self._sem_size = want
+        return self._analysis_sem
+
+    async def _execute_analysis(self, actx):
+        """引擎分析+报告+回复（可并发段）：受有界信号量约束。defer 后台任务内的
+        未捕获异常兜底记审计并把悬挂的 run 置 failed，不允许永远 running。"""
+        async with self._analysis_gate():
+            try:
+                return await self._execute_analysis_inner(actx)
+            except Exception as e:
+                run_id = actx.get("run_id")
+                self.db.audit("task", "process_error",
+                              (actx.get("group") or "")[:50], str(e)[:200], run_id)
+                row = (self.db.one("SELECT status FROM runs WHERE run_id=?", run_id)
+                       if run_id else None)
+                if row and row["status"] == "running":
+                    self.db.update("runs", "run_id", run_id, status="failed",
+                                   finished_at=now(), error_msg=str(e)[:500])
+                return {"handled": True, "run_id": run_id, "status": "failed"}
+
+    async def _execute_analysis_inner(self, actx):
+        db = self.db
+        msg = actx["msg"]
+        run_id = actx["run_id"]
+        trigger, source = actx["trigger"], actx["source"]
+        parsed, audit_parsed = actx["parsed"], actx["audit_parsed"]
+        codes, matched_sols = actx["codes"], actx["matched_sols"]
+        batched, identities = actx["batched"], actx["identities"]
+        text, ctx_text = actx["text"], actx["ctx_text"]
+        corr, pre, pb, items = actx["corr"], actx["pre"], actx["pb"], actx["items"]
         try:
             result, eng, ver = await engine.analyze(
                 self.cfg, db, {"text": ctx_text, "source": source,
@@ -501,6 +661,9 @@ class Pipeline:
         # 收敛结果回写 result 使报告侧车与库内一致
         fin = self._store_intent(run_id, result.get("intent"), pre)
         result["intent"] = fin
+        if pb:
+            # 沉淀方案复用标注进报告侧车（V40 SLA），供事后审计快速核验的出处
+            result["playbook"] = pb
         db.audit("intent", "classified", msg["group"],
                  f"type={fin['type']} conf={fin.get('confidence')} source={fin.get('source', 'ai')}",
                  run_id)
@@ -595,6 +758,8 @@ class Pipeline:
                                         "at_me": trigger == "dingtalk_at_me",
                                         "audit_parsed": audit_parsed,
                                         "reply_target": msg.get("reply_target") or msg["group"]})
+        # 成功且结论确定的问题类分析自动沉淀方案（V40 SLA），供同类报警快速核验复用
+        self._sediment_playbook(run_id, text, result, eng, ver)
         out = {"handled": True, "run_id": run_id, "normal": result.get("normal")}
         if batched:
             out["batch_size"] = len(items)
@@ -863,7 +1028,7 @@ class Pipeline:
                        "报警", "审计", "traceId", "eagleEye", "异常", "失败", "分析",
                        "帮我", "查一下", "咨询", "工单", "排查", "资损", "金额", "退款")
 
-    async def _process_private(self, msg):
+    async def _process_private(self, msg, defer=False):
         """私聊消息路由：工作咨询生成分析与回复草稿（默认不自动回复）；无关聊天仅记录。"""
         db = self.db
         text = msg.get("text") or ""
@@ -878,10 +1043,10 @@ class Pipeline:
         item = {"msg": msg, "entry": {"id": "private-direct"}, "rule_hit": "private_direct",
                 "trigger": "dingtalk_private", "source": "private_qa", "parsed": None,
                 "audit_parsed": None, "audit_json": None, "codes": [], "matched_sols": [],
-                "arrived_at": now(),
+                "arrived_at": msg.get("arrived_at") or now(),
                 "pre_intent": ({"type": pre_label, "reason": pre_reason}
                                if pre_label in ("consult", "execute") else None)}
-        return await self._analyze_items([item])
+        return await self._analyze_items([item], defer=defer)
 
     def _gate_evaluate(self, group, result, run_id, source_text="", received_at="", ctx=None):
         """Reply Risk Gate 评估：校验写条目、计算外层放行、执行门禁决策并回写 result/报告。

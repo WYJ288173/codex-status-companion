@@ -9,7 +9,7 @@ TPL = """# {title}
 - 触发来源：{source}
 - 使用引擎：{engine}
 - 判定：{verdict}
-
+{pb_line}
 ## 结论
 
 {conclusion}
@@ -71,9 +71,14 @@ def write_report(cfg, db, run_id, result, source, engine, kb_refs=None, audit_li
     anomalies = "\n".join(f"- [{a.get('severity')}] {a.get('summary')}" for a in result.get("anomalies", [])) or "- 无"
     suggestions = "\n".join(_fmt_suggestion(s) for s in result.get("suggestions", []) if s) or "- 无"
     path = os.path.join(rel, f"{run_id}.md")
+    # 沉淀方案复用标注（V40 SLA）：报告头部注明本次分析复用了同类报警的历史方案
+    pb = result.get("playbook") or {}
+    pb_line = (f"- 沉淀复用：命中同类报警沉淀方案（已复用 {pb.get('hits', 0)} 次，"
+               f"源 run {pb.get('source_run') or '-'}）\n" if pb.get("signature") else "\n")
     with open(os.path.join(cfg.workspace, path), "w", encoding="utf-8") as f:
         f.write(TPL.format(title=f"LocalAgent 分析报告 {run_id}", ts=now(), source=source,
-                           engine=engine, verdict=verdict, conclusion=conclusion,
+                           engine=engine, verdict=verdict, pb_line=pb_line,
+                           conclusion=conclusion,
                            analysis=analysis, anomalies=anomalies, suggestions=suggestions,
                            evidence=evidence,
                            audit="\n".join(audit_lines or []) or "- 见审计日志"))
@@ -91,6 +96,7 @@ def write_report(cfg, db, run_id, result, source, engine, kb_refs=None, audit_li
                         "suggestions": [s for s in result.get("suggestions", []) if s],
                         "correlation": result.get("correlation"),
                         "skills_used": result.get("skills_used") or [],
+                        "playbook": result.get("playbook"),
                         "evidence_warning": result.get("evidence_warning", ""),
                         "audit": audit_lines or []}, f, ensure_ascii=False, indent=1)
     except Exception:

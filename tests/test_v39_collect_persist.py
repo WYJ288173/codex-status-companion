@@ -81,10 +81,10 @@ async def blocked_worker_case():
     release = asyncio.Event()
     real_process = p.process
 
-    async def slow_process(msg):
+    async def slow_process(msg, defer=False):
         started.set()
         await release.wait()
-        return await real_process(msg)
+        return await real_process(msg, defer=defer)
 
     p.process = slow_process
     worker = asyncio.ensure_future(p.worker_loop())

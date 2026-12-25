@@ -1035,3 +1035,68 @@ worker 再忙中枢也实时可见。
 - 30 分钟引擎超时未生效的根因（主循环同步阻塞点）未定位——解耦后
   中枢失明已消除，但 worker 卡死仍会拖慢分析吞吐。
 - 建议后续：stale running run 看门狗、alert_oid 从分析 summary 回填。
+
+# 交接存档追加（2026-12-25 · V40 十分钟 SLA 提效包）
+
+## 背景
+用户报告：预订指标报警（改签底座质量监控群）采集后半小时无分析结果。
+诊断出三层叠加延迟（以 12-25 09:05 报警为例，实际 28 分钟产出报告）：
+① 串行 worker 排队：前一分析未结束时后续报警全部排队（当日 09:09 报警
+   排队 24 分钟）；② 聚合窗口从 dequeue 起算，排队时间叠加进窗口；
+③ 引擎探索式分析 7-58 分钟（中位 16），每条报警从零探索取证路径。
+用户拍板：**并发 2 路**、**聚合窗口 5→2 分钟**，SLA 目标采集→报告 ≤10 分钟，
+且重复性报警须沉淀分析方案优先复用。
+
+## 已交付（39 个测试套件全绿，新增 test_v40 24 项）
+1. 【pipeline worker defer】路由与分析解耦：worker 仍串行消费（守卫/去重判定
+   有序），process(defer=True) 完成路由/落库/开批即返回，引擎分析经
+   _execute_analysis 提交有界并发池（信号量 notify.max_concurrent_analyses，
+   默认 2）；直调 process（测试/模拟注入/rerun）保持同步等待语义。
+   _analyze_items 拆为同步准备段（run 插入+回写+上下文+方案命中）与可并发
+   执行段（引擎+报告+回复）；defer 任务未捕获异常兜底置 failed 不悬挂。
+2. 【聚合窗口到达时刻起算】enqueue 给消息定格 arrived_at；process 开批时
+   剩余窗口 = agg_min -（now - 首条到达时刻），排队超窗开批即冲刷（剩余 0），
+   排队时间不再吃窗口。agent.yaml aggregate_minutes 5→2。
+3. 【分析方案沉淀与复用（analysis_playbooks 表）】
+   - 签名 matcher.alert_signature：报警规则名（监控项+指标行）+摘要错误码细分
+     （rule:X|err:C-1-6007）；无规则名（非 Sunfire）不沉淀不复用。
+   - 沉淀 _sediment_playbook：run 成功且结论确定（非 normal、非归因待定、
+     无不确定表述）自动落库根因+已验证排查路径（evidence）+skills_used；
+     同签名再沉淀以最新 run 覆盖，hits 复用计数保留。
+   - 复用 _find_playbook/_render_playbook：同类报警命中时注入引擎上下文
+     「沉淀分析方案」，要求按历史路径快速核验、证据一致按历史结论快速出报告、
+     发现差异立即放弃沉淀路径回标准全面分析——质量不降级（仍须本次取证）。
+     hits+1、审计 playbook_reused、报告头部与 JSON 侧车标注「沉淀复用」。
+4. 【db】SCHEMA 增 analysis_playbooks；AUDIT_ACTIONS 增 playbook_saved/
+   playbook_reused（数据变更类）。【reports】TPL 头部增沉淀复用行、JSON 侧车
+   增 playbook 字段。
+5. 【测试】test_v40_sla_efficiency.py 24 项：签名、沉淀门禁（normal/疑似/
+   归因待定/无规则名不沉淀）、复用注入+hits+审计+报告标注、窗口到达折算
+   （新鲜≈全窗/超窗=0/中途折算）、worker 不被引擎占住、并发峰值=2 且可配
+   （max=1 退化为串行）、直调同步语义；test_v39 slow_process 签名适配
+   worker 新调用契约（defer 参数）。
+
+## 行为变化说明（相对 V39）
+- worker 不再被引擎长分析占住：排队消息毫秒级路由落库开 run（running 态
+  即可见），引擎执行最多 2 路并发（2 个 qodercli 子进程，CPU/内存约翻倍，
+  用户已确认）；第 3 个起在信号量上排队（FIFO）。
+- 直调 process（模拟注入/rerun/测试）与 worker 路径共用并发闸：两个 worker
+  分析在跑时，手动触发的分析会等 permit（原先可与 worker 并行，现为有界）。
+- 聚合窗口 2 分钟：2 分钟后才到的同报警尾巴按 V36 oid 归并挂既有 run，
+  不再并入同一份报告（用户已确认取舍）。
+- 同类报警（同规则+同错误码）成功分析后自动沉淀；下次命中注入历史根因
+  与排查路径。引擎仍须用本次 trace/订单重新取证，不允许直接抄历史结论。
+
+## 验证
+- 39 个测试套件全绿（含新增 test_v40 24 项）。
+- 生效需重启：`bash scripts/stop.sh && bash scripts/start.sh`（重启前确认
+  无 in-flight run：SELECT run_id FROM runs WHERE status='running'）。
+
+## 遗留（本次未做，另立任务）
+- 引擎单次分析 7-58 分钟的绝对时长未根治：沉淀方案复用是主要提速手段，
+  首次出现的报警仍可能超 10 分钟 SLA（探索式取证是质量底线，属已知取舍）。
+- stale running run 看门狗、alert_oid 回填、_poll_private hits 计数失效，
+  仍沿用 V39 遗留记录。
+- 沉淀方案无过期/失效机制：根因修复上线后历史方案可能过期误导——引擎侧
+  已要求「发现差异立即放弃沉淀路径」兜底，如需主动失效可在表上加
+  last_used_at 窗口清理。

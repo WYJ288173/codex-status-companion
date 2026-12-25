@@ -38,6 +38,12 @@ CREATE TABLE IF NOT EXISTS dev_requests (
   id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, source_run_id TEXT,
   title TEXT, draft_md TEXT, status TEXT, aone_url TEXT, aone_id TEXT,
   current_step TEXT, step_artifacts_json TEXT, error TEXT);
+CREATE TABLE IF NOT EXISTS analysis_playbooks (
+  signature TEXT PRIMARY KEY, rule_name TEXT, err_code TEXT,
+  conclusion TEXT, summary TEXT, evidence TEXT, skills_used TEXT,
+  anomalies TEXT, source_run_id TEXT, hits INTEGER DEFAULT 0,
+  engine TEXT, engine_version TEXT,
+  created_at TEXT, updated_at TEXT, last_used_at TEXT);
 """
 
 
@@ -56,7 +62,7 @@ AUDIT_ACTIONS = frozenset({
     "alert_ignored", "alert_dedup_ignored", "replies_ignored_all", "feedback",
     "cleanup_expired", "cleanup_private", "archive_old", "purge_year", "enforce_quota",
     "stale_runs_marked_failed", "batch_escalated", "request_purged_dangling",
-    "alert_merged", "taken_over_cleanup",
+    "alert_merged", "taken_over_cleanup", "playbook_saved", "playbook_reused",
     "tool_added", "tool_edited", "tool_saved", "tool_deleted",
     "reanalyze", "rerun_submitted", "manual_trigger_solution",
     "create_requested", "created", "create_failed", "engine_unavailable",

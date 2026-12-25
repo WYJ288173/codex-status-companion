@@ -76,7 +76,10 @@ notify:
   ignore_cooldown_hours: 4
   reply_rate_per_minute: 3
   cooldown_seconds: 0
-  aggregate_minutes: 5
+  # V40 SLA（报警采集→报告 ≤10 分钟）：聚合窗口从消息到达时刻起算 2 分钟；
+  # 引擎分析有界并发 2 路（用户已确认），重复报警命中沉淀方案快速核验
+  aggregate_minutes: 2
+  max_concurrent_analyses: 2
 web:
   host: 127.0.0.1
   port: 8765

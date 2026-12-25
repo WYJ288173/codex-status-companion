@@ -65,6 +65,24 @@ def alert_oid_of(text):
     return None
 
 
+# 摘要行错误码（如 [国内,C-1-6007,占座被拒] / P-1008-99-003 文案引用）
+_ERR_CODE_RE = re.compile(r"\b([CP]-\d{1,3}-[0-9-]{1,12})\b")
+
+
+def alert_signature(text):
+    """分析方案沉淀签名（V40 同类报警归并键）：报警规则名（监控项+指标行）为主，
+    摘要行带错误码时追加细分；同签名报警视为同一类问题，优先复用已沉淀分析方案。
+    非 Sunfire 报警（无规则名）不参与沉淀与复用——家族键过宽，误复用会误导取证。"""
+    if not text:
+        return None
+    parsed = parse_sunfire_alert(text)
+    rule = (parsed or {}).get("rule_name") or ""
+    if not rule:
+        return None
+    m = _ERR_CODE_RE.search(text)
+    return f"rule:{rule}|err:{m.group(1)}" if m else f"rule:{rule}"
+
+
 def parse_sunfire_alert(text):
     """从 Sunfire 群报警文本中提取结构化字段；非报警文本返回 None。"""
     if "报警" not in text and "告警" not in text:
